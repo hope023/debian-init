@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================
 # 02-desktop.sh — 桌面环境
-#   GNOME + GDM3 + Xorg 会话 / 中文字体 / locale 与时区
+#   GNOME + GDM3（默认 Wayland，也装了 Xorg 会话）/ 中文字体 / locale 与时区
 #   fcitx5 中文输入法（预置拼音 + 自启动）
 # 用法：./02-desktop.sh
 # 说明：装完重启进入 GNOME；输入法在注销重新登录后生效
@@ -18,12 +18,20 @@ preseed_gdm() {
 
 install_gnome() {
   # gnome-core 本身已依赖 gdm3；这里显式补上 Xorg 会话与基础主题
-  # （脚本用 --no-install-recommends，gdm3 推荐的 xserver-xorg 不会被自动装上）
+  # （脚本用 --no-install-recommends，下列 Recommends 都不会被自动装上）
+  #   · network-manager 只 Recommends wpasupplicant/iw：不补就没有 Wi-Fi
+  #   · xserver-xorg-core 只 Recommends libgl1-mesa-dri/libegl-mesa0：不补 GL/EGL 起不来
   apt_install gnome-core gnome-tweaks gnome-shell-extension-manager \
-    network-manager-gnome xdg-user-dirs gnome-color-manager gnome-remote-desktop \
+    network-manager-gnome network-manager wpasupplicant iw modemmanager dnsmasq-base \
+    libgl1-mesa-dri libegl-mesa0 libglx-mesa0 \
+    xdg-user-dirs gnome-color-manager gnome-remote-desktop \
     xserver-xorg x11-xkb-utils desktop-base at-spi2-core zenity
   # non-free-firmware 里的显卡 / 无线固件：安装器没勾时桌面会缺驱动
   apt_install_optional firmware-linux
+  # 有 systemd 时确保默认进图形界面（WSL 已在 main 里挡掉）
+  if [[ "$(cat /proc/1/comm 2>/dev/null)" == "systemd" ]]; then
+    $SUDO systemctl set-default graphical.target || warn "设置默认 graphical.target 失败"
+  fi
   ok "GNOME 桌面安装完成（含 Xorg 会话，重启后进入图形界面）"
 }
 
@@ -39,7 +47,12 @@ setup_locale() {
   # zh_CN.UTF-8 里的 . 在正则里要写成 \.
   lang_re="${SYSTEM_LANG//./\\.}"
   if ! grep -qE "^${lang_re} UTF-8" /etc/locale.gen 2>/dev/null; then
-    $SUDO sed -i "s/^# *${lang_re} UTF-8/${SYSTEM_LANG} UTF-8/" /etc/locale.gen
+    if grep -qE "^# *${lang_re} UTF-8" /etc/locale.gen 2>/dev/null; then
+      $SUDO sed -i "s/^# *${lang_re} UTF-8/${SYSTEM_LANG} UTF-8/" /etc/locale.gen
+    else
+      # 极简安装里 /etc/locale.gen 可能连注释行都没有，直接补一行
+      printf '%s UTF-8\n' "$SYSTEM_LANG" | $SUDO tee -a /etc/locale.gen >/dev/null
+    fi
   fi
   $SUDO locale-gen
   $SUDO update-locale LANG="$SYSTEM_LANG"
@@ -110,15 +123,25 @@ EOF
 }
 
 tweak_gnome() {
-  if ! have gsettings || [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-    warn "当前不是图形会话，跳过 GNOME 字体/主题设置"
+  if ! have gsettings; then
+    warn "没有 gsettings，跳过 GNOME 字体/主题设置"
     return 0
   fi
-  gsettings set org.gnome.desktop.interface font-name 'Noto Sans CJK SC 11' || true
-  gsettings set org.gnome.desktop.interface document-font-name 'Noto Sans CJK SC 11' || true
-  gsettings set org.gnome.desktop.interface monospace-font-name 'JetBrains Mono 11' || true
+  local -a gs=(gsettings)
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+    # 在 SSH / tty 下没有会话总线：用 dbus-run-session 起一个临时总线，
+    # 设置仍会写进 dconf，登录后生效
+    if ! have dbus-run-session; then
+      warn "没有 dbus-run-session，跳过 GNOME 外观设置"
+      return 0
+    fi
+    gs=(dbus-run-session -- gsettings)
+  fi
+  "${gs[@]}" set org.gnome.desktop.interface font-name 'Noto Sans CJK SC 11' || true
+  "${gs[@]}" set org.gnome.desktop.interface document-font-name 'Noto Sans CJK SC 11' || true
+  "${gs[@]}" set org.gnome.desktop.interface monospace-font-name 'JetBrains Mono 11' || true
   if [[ "$GNOME_DARK_MODE" == "1" ]]; then
-    gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' || true
+    "${gs[@]}" set org.gnome.desktop.interface color-scheme 'prefer-dark' || true
   fi
   ok "GNOME 外观设置完成"
 }

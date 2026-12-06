@@ -24,9 +24,31 @@ configure_git() {
 
 # 切源、下载、探针都要用 curl；极简安装可能没带，先用现有源补上
 ensure_net_tools() {
-  have curl && return 0
-  warn "系统里没有 curl，先用当前软件源补装（此时还不切镜像）"
-  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -q || warn "apt update 失败，仍然尝试安装"
+  if have curl; then
+    # 有 curl 但没 CA 证书时，https 镜像探测会全部失败；先用当前源补上
+    if ! deb_installed ca-certificates; then
+      info "补装 ca-certificates（https 源探测需要）"
+      $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -q >/dev/null 2>&1 || warn "apt update 失败"
+      $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q ca-certificates || warn "ca-certificates 安装失败，https 镜像探测可能不可用"
+    fi
+    return 0
+  fi
+
+  if have wget; then
+    # 没有 curl 但有 wget：先用 wget 探测候选镜像并切源，
+    # 避免官方源不可达时卡在“装 curl”这一步
+    info "没有 curl，先用 wget 选源，再补装 curl"
+    setup_apt_sources
+  else
+    warn "既没有 curl 也没有 wget：直接按当前软件源尝试"
+    if $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -q; then
+      APT_INDEX_READY=1
+      touch "$APT_STAMP" 2>/dev/null || true
+    else
+      warn "apt update 失败，仍然尝试安装"
+    fi
+  fi
+
   if ! apt_install ca-certificates curl wget; then
     die "curl 装不上：先手动执行 sudo apt install -y curl ca-certificates wget，再重跑本脚本"
   fi
@@ -189,10 +211,11 @@ install_java_toolchain() {
   fi
 
   info "SDKMAN 在线可用，安装 JDK 8 / 17 / 21 与 Maven"
-  install_sdk_java 8  || warn "JDK 8 安装失败"
-  install_sdk_java 17 || warn "JDK 17 安装失败"
-  install_sdk_java 21 || warn "JDK 21 安装失败"
-  sdk install maven </dev/null || warn "Maven 安装失败，可稍后执行 sdk install maven"
+  local rc=0
+  install_sdk_java 8  || { warn "JDK 8 安装失败"; rc=1; }
+  install_sdk_java 17 || { warn "JDK 17 安装失败"; rc=1; }
+  install_sdk_java 21 || { warn "JDK 21 安装失败"; rc=1; }
+  sdk install maven </dev/null || { warn "Maven 安装失败，可稍后执行 sdk install maven"; rc=1; }
 
   if [[ -n "${SDK_JAVA_8:-}" ]]; then
     if [[ "${SET_DEFAULT_JAVA:-1}" == "1" ]]; then
@@ -206,9 +229,10 @@ install_java_toolchain() {
     fi
   else
     warn "JDK 8 没有装上，未设置默认 JDK"
+    rc=1
   fi
   set -u
-  return 0
+  return "$rc"
 }
 
 rustup_arch() {
@@ -227,10 +251,11 @@ install_rust() {
       warn "不支持的 CPU 架构，跳过 Rust"
       return 1
     fi
-    # 直接下 rustup-init 二进制，比 curl|sh 稳；两个源各试一次
+    # 直接下 rustup-init 二进制，比 curl|sh 稳；按配置的镜像优先，官方源兜底
     local -a sources=(
-      "https://static.rust-lang.org/rustup/dist/${arch}-unknown-linux-gnu/rustup-init|${RUSTUP_DIST_SERVER}"
+      "${RUSTUP_DIST_SERVER%/}/rustup/dist/${arch}-unknown-linux-gnu/rustup-init|${RUSTUP_DIST_SERVER}"
       "https://mirrors.ustc.edu.cn/rust-static/rustup/dist/${arch}-unknown-linux-gnu/rustup-init|https://mirrors.ustc.edu.cn/rust-static"
+      "https://static.rust-lang.org/rustup/dist/${arch}-unknown-linux-gnu/rustup-init|https://static.rust-lang.org"
     )
     for entry in "${sources[@]}"; do
       url="${entry%%|*}"
@@ -294,15 +319,18 @@ install_python() {
 
 configure_shell() {
   local rc="$HOME/.bashrc"
-  ensure_line "$rc" 'export NVM_DIR="$HOME/.nvm"'
-  ensure_line "$rc" '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"'
-  ensure_line "$rc" 'export SDKMAN_DIR="$HOME/.sdkman"'
-  ensure_line "$rc" '[[ -s "$SDKMAN_DIR/bin/sdkman-init.sh" ]] && source "$SDKMAN_DIR/bin/sdkman-init.sh"'
-  ensure_line "$rc" '[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"'
+  # nvm / SDKMAN / cargo 的安装器自己会往 .bashrc 写加载语句，
+  # 这里先看有没有，避免重跑后同一段被加载两遍
+  grep -qF 'NVM_DIR=' "$rc" 2>/dev/null || ensure_line "$rc" 'export NVM_DIR="$HOME/.nvm"'
+  grep -qF 'nvm.sh' "$rc" 2>/dev/null || ensure_line "$rc" '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"'
+  grep -qF 'SDKMAN_DIR=' "$rc" 2>/dev/null || ensure_line "$rc" 'export SDKMAN_DIR="$HOME/.sdkman"'
+  grep -qF 'sdkman-init.sh' "$rc" 2>/dev/null || ensure_line "$rc" '[[ -s "$SDKMAN_DIR/bin/sdkman-init.sh" ]] && source "$SDKMAN_DIR/bin/sdkman-init.sh"'
+  grep -qF '.cargo/env' "$rc" 2>/dev/null || ensure_line "$rc" '[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"'
   ok "已更新 ~/.bashrc"
 }
 
 main() {
+  local rc=0
   if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     sed -n '2,8p' "$0"
     exit 0
@@ -319,7 +347,7 @@ main() {
   setup_apt_sources
 
   section "安装基础命令行工具"
-  apt_install ca-certificates curl wget gnupg git unzip zip tar xz-utils \
+  apt_install ca-certificates curl wget gnupg git openssh-client unzip zip tar xz-utils \
     jq tree htop less vim nano bash-completion man-db locales tzdata rsync \
     build-essential pkg-config libssl-dev
 
@@ -332,6 +360,7 @@ main() {
   section "安装 Java 工具链（SDKMAN / JDK 8·17·21 / Maven）"
   if ! install_java_toolchain; then
     warn "Java 工具链未安装（SDKMAN 装不上或 api 不可达），继续后面的步骤"
+    rc=1
   fi
 
   section "安装 Rust 工具链"
@@ -343,6 +372,10 @@ main() {
   section "写入 shell 启动配置"
   configure_shell
 
+  if [[ "$rc" -ne 0 ]]; then
+    warn "01 有失败项（见上），其余步骤已完成"
+    exit 1
+  fi
   ok "01 基础环境完成。执行 source ~/.bashrc 或重新登录生效。"
   info "日志：$LOG_FILE"
 }

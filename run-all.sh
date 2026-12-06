@@ -2,7 +2,7 @@
 # =============================================================
 # run-all.sh — 依次执行 01/02/03/03-plus/04/05/06
 # 用法：./run-all.sh [--yes] [--no-desktop]
-#   --yes         不逐段询问
+#   --yes         不逐段询问（06 只装 hide，不初始化密库）
 #   --no-desktop  跳过 02-desktop 和 03-apps-plus（WSL / 无图形界面）
 # 说明：WSL 里自动按 --no-desktop 处理；run-wsl-all.sh 是本脚本的简写入口
 # =============================================================
@@ -14,9 +14,13 @@ AUTO=0
 NO_DESKTOP=0
 for arg in "$@"; do
   case "$arg" in
+    -h|--help)
+      sed -n '2,7p' "$0"
+      exit 0
+      ;;
     --yes|-y) AUTO=1 ;;
     --no-desktop|--wsl) NO_DESKTOP=1 ;;
-    *) echo "未知参数：$arg（可用 --yes / --no-desktop）" >&2; exit 2 ;;
+    *) echo "未知参数：$arg（可用 -h / --yes / --no-desktop）" >&2; exit 2 ;;
   esac
 done
 
@@ -54,7 +58,15 @@ for script in "${SCRIPTS[@]}"; do
     fi
   fi
   echo "========== $script =========="
-  if ! bash "$script"; then
+  rc=0
+  if [[ "$script" == "06-vault.sh" && "$AUTO" -eq 1 ]]; then
+    # 全自动模式没有人守着抄 Masterkey，不能顺手建库；只装 hide，建库留给用户手动做
+    echo "（全自动模式：06 只装 hide，不初始化密库；需要时手动执行 hide init）"
+    VAULT_INIT=0 bash "$script" || rc=$?
+  else
+    bash "$script" || rc=$?
+  fi
+  if (( rc != 0 )); then
     echo "$script 有失败项，继续后面的脚本" >&2
     FAILED_SCRIPTS+=("$script")
   fi

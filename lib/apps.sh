@@ -8,11 +8,11 @@
 
 # ---------- 应用清单 ----------
 # 允许的名字：firefox vscode wechat obsidian flclash dbx hoppscotch
-#            helium steam handy handy_model obs timeshift extras local_debs
+#            helium steam handy obs timeshift extras local_debs
 apps_in_group() {
   case "$1" in
     base) printf '%s\n' "${APPS_BASE:-vscode dbx local_debs}" ;;
-    plus) printf '%s\n' "${APPS_PLUS:-firefox wechat obsidian flclash hoppscotch helium steam handy handy_model obs timeshift extras}" ;;
+    plus) printf '%s\n' "${APPS_PLUS:-firefox wechat obsidian flclash hoppscotch helium steam handy obs timeshift extras}" ;;
     *)    return 1 ;;
   esac
 }
@@ -20,7 +20,7 @@ apps_in_group() {
 # 官方只发 amd64 包的应用，其它架构直接跳过，免得跑一串 404
 app_is_amd64_only() {
   case "$1" in
-    vscode|wechat|obsidian|flclash|dbx|hoppscotch|helium|steam|handy|handy_model) return 0 ;;
+    vscode|wechat|obsidian|flclash|dbx|hoppscotch|helium|steam|handy) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -28,7 +28,7 @@ app_is_amd64_only() {
 # ---------- base ----------
 install_firefox() {
   ensure_apt_index firefox-esr || { warn "APT 索引不可用，Firefox 跳过"; return 1; }
-  apt_install firefox-esr firefox-esr-l10n-zh-cn
+  apt_install firefox-esr firefox-esr-l10n-zh-cn || return 1
   ok "Firefox ESR 安装完成"
 }
 
@@ -41,7 +41,7 @@ install_vscode() {
   local deb
   deb="$(find "$SCRIPT_DIR/debs" -maxdepth 1 -name 'code_*_amd64.deb' -print -quit 2>/dev/null || true)"
   if [[ -n "$deb" ]]; then
-    install_deb_file "$deb"
+    install_deb_file "$deb" || return 1
     return 0
   fi
 
@@ -55,7 +55,7 @@ install_vscode() {
   if curl -fL --retry 2 --connect-timeout 10 --max-time 600 \
       "${progress[@]}" -o "$file.part" "$url"; then
     mv "$file.part" "$file"
-    install_deb_file "$file"
+    install_deb_file "$file" || return 1
     return 0
   fi
   rm -f "$file.part"
@@ -98,7 +98,7 @@ install_dbx() {
 
 # debs/ 里手动放入的其他安装包，一并装上（VS Code 已在上一步处理）
 install_local_debs() {
-  local f
+  local f rc=0
   shopt -s nullglob
   for f in "$SCRIPT_DIR"/debs/*.deb; do
     case "$(basename "$f")" in
@@ -108,9 +108,10 @@ install_local_debs() {
       info "已装同版本，跳过 $(basename "$f")"
       continue
     fi
-    install_deb_file "$f" || warn "安装 $(basename "$f") 失败"
+    install_deb_file "$f" || { warn "安装 $(basename "$f") 失败"; rc=1; }
   done
   shopt -u nullglob
+  return "$rc"
 }
 
 # ---------- plus ----------
@@ -134,7 +135,7 @@ install_obsidian() {
 }
 
 install_flclash() {
-  if have flclash; then
+  if deb_installed flclash; then
     ok "FlClash 已安装"
     return 0
   fi
@@ -143,7 +144,7 @@ install_flclash() {
 }
 
 install_hoppscotch() {
-  if have hoppscotch; then
+  if deb_installed hoppscotch; then
     ok "Hoppscotch 已安装"
     return 0
   fi
@@ -213,81 +214,19 @@ install_handy() {
   install_github_deb cjpais/Handy 'Handy_[0-9.]+_amd64[.]deb$' Handy
 }
 
-# 模型名 → "URL|文件名|sha256|大小MB"；默认 turbo（多语种含中文）
-handy_model_spec() {
-  case "${HANDY_MODEL:-turbo}" in
-    turbo)
-      echo "https://blob.handy.computer/ggml-large-v3-turbo.bin|ggml-large-v3-turbo.bin|1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69|1549" ;;
-    medium)
-      echo "https://blob.handy.computer/whisper-medium-q4_1.bin|whisper-medium-q4_1.bin|79283fc1f9fe12ca3248543fbd54b73292164d8df5a16e095e2bceeaaabddf57|469" ;;
-    small)
-      echo "https://blob.handy.computer/ggml-small.bin|ggml-small.bin|1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b|465" ;;
-    parakeet)
-      echo "https://hf-mirror.com/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/main/parakeet-unified-en-0.6b-Q8_0.gguf|parakeet-unified-en-0.6b-Q8_0.gguf||731" ;;
-    *)
-      return 1 ;;
-  esac
-}
-
-# 预下载 Handy 的默认语音模型到它的 app data 目录，首次启动就不用再等
-install_handy_model() {
-  local spec url file sum size dir target resume=()
-  if [[ "${HANDY_MODEL:-turbo}" == "none" ]]; then
-    info "HANDY_MODEL=none，跳过模型预下载"
-    return 0
-  fi
-  # Handy 没装上就别白下 1.5G 模型
-  if ! deb_installed handy && ! have handy; then
-    info "Handy 未安装，跳过语音模型预下载"
-    return 0
-  fi
-  if ! spec="$(handy_model_spec)"; then
-    warn "HANDY_MODEL=${HANDY_MODEL:-} 不认识，可选 turbo / medium / small / parakeet"
-    return 1
-  fi
-  url="${spec%%|*}"; spec="${spec#*|}"
-  file="${spec%%|*}"; spec="${spec#*|}"
-  sum="${spec%%|*}"; size="${spec#*|}"
-  dir="${XDG_DATA_HOME:-$HOME/.local/share}/com.pais.handy/models"
-  target="$dir/$file"
-  if [[ -s "$target" ]]; then
-    ok "Handy 模型已存在：$file（$(du -h "$target" 2>/dev/null | cut -f1)），跳过"
-    return 0
-  fi
-  mkdir -p "$dir"
-  if [[ -s "$target.part" ]]; then
-    resume=(-C -)
-  fi
-  info "下载 Handy 模型 ${HANDY_MODEL:-turbo}：$file（约 ${size} MB）→ $dir"
-  if ! curl -fL "${resume[@]}" --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 7200 \
-      --no-progress-meter -o "$target.part" "$url"; then
-    warn "Handy 模型下载失败：$url（已下部分保留，重跑会续传）"
-    return 1
-  fi
-  if [[ -n "$sum" ]] && have sha256sum; then
-    if [[ "$(sha256sum "$target.part" | cut -d' ' -f1)" != "$sum" ]]; then
-      warn "模型校验失败，删除重下"; rm -f "$target.part"; return 1
-    fi
-    info "SHA-256 校验通过"
-  fi
-  mv "$target.part" "$target"
-  ok "Handy 模型就位：$target"
-}
-
 install_obs() {
-  apt_install obs-studio obs-plugins
+  apt_install obs-studio obs-plugins || return 1
   ok "OBS Studio 安装完成"
 }
 
 install_timeshift() {
-  apt_install timeshift pkexec
+  apt_install timeshift pkexec || return 1
   ok "Timeshift 安装完成（首次运行会引导创建快照）"
 }
 
 install_extras() {
-  # SnowShot 官方只有 Windows/macOS 版，Linux 截图仍用 flameshot
-  apt_install_optional flameshot gnome-shell-extension-appindicator
-  ok "附加工具完成（flameshot 截图；AppIndicator 扩展供微信/FlClash 托盘图标）"
+  apt_install_optional gnome-shell-extension-appindicator
+  ok "附加工具完成（AppIndicator 扩展供微信/FlClash 托盘图标）"
 }
 
 # ---------- 分组执行 ----------

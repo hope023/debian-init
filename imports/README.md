@@ -19,8 +19,8 @@ WSL 里更省事：项目本身在 `/mnt/d`，直接在资源管理器把 `D:\ho
 
 ## 行为
 
-- 目标已存在**默认跳过**（App 跑过一次就会自己建配置，覆盖会丢 Linux 侧改动）；要强覆盖设 `IMPORT_OVERWRITE=1`，直接删掉旧目录再复制，不留备份。
-- 复制完清掉 `desktop.ini`、`Thumbs.db`、`*:Zone.Identifier`，权限修回 `u+rwX`（drvfs 下一律 0777，不修等于把配置摊给全机读）。
+- 目标目录不存在就直接建；已存在则**按文件合并覆盖**（不整目录替换、不留备份，同名文件以源为准）。
+- 复制完清掉 `desktop.ini`、`Thumbs.db`、`*:Zone.Identifier`，权限收回成 `u+rwX`、group/other 无权限（drvfs 下一律 0777，不修等于把配置摊给全机读）。
 - `IMPORT_SKIP` 里的通配符会被删掉：带 `/` 的按相对路径匹配（`*/plugins/.runtime/*`），不带的按文件名匹配（`*.zip`、`jre-*`）。残留的 `*.exe`/`*.dll`/`*.zip`/`jre-*`/`*-wal`/缓存目录会收到一条提醒。
 
 ## 什么值得导入、什么别带
@@ -70,4 +70,4 @@ cp imports/ai.l0ng.openidea/settings.toml ~/.config/ai.l0ng.openidea/
 3. 只把需要的数据文件覆盖进去（例如 `dbx.db` → `~/.config/com.dbx.app/dbx.db`）。
 4. 或者用 `05-imports.sh`，但把 `IMPORT_SKIP` 配好，挡掉二进制与缓存。
 
-整目录替换只适合「Linux 端还没跑过、想直接继承 Windows 配置」且你确认里面没有 Windows 专属文件的情况。
+整目录合并只适合「Linux 端还没跑过、想直接继承 Windows 配置」且你确认里面没有 Windows 专属文件的情况。

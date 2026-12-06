@@ -112,7 +112,7 @@ cmd_mount() {
   mkdir -p "$MOUNT"
   chmod 700 "$MOUNT"
   # 前台运行：这个进程活着 = 明文可访问；进程退出 = 自动卸载
-  gocryptfs "$CIPHER" "$MOUNT"
+  gocryptfs "$CIPHER" "$MOUNT" || { echo "挂载失败：$CIPHER → $MOUNT" >&2; exit 1; }
   if is_mounted; then
     echo "已挂载：$MOUNT（Ctrl-C / 关终端 = 卸载；想常驻可放 tmux）"
   fi

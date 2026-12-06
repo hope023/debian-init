@@ -7,7 +7,7 @@
 #   只做“复制 + 清理”，不解析配置内容：
 #     目标目录不存在就直接建；已存在则按文件合并覆盖（不做整目录替换、不留备份）
 #     从 NTFS 带过来的 desktop.ini / Thumbs.db / :Zone.Identifier 会被清掉，
-#     并把权限修回 u+rwX（drvfs 下一律 0777，不修等于把配置摊给别人读）
+#     并把权限收回成 u+rwX、group/other 无权限（drvfs 下一律 0777，不修等于把配置摊给别人读）
 # 用法：./05-imports.sh
 # 说明：源目录与要导入的目录见 config.env 的 IMPORT_SOURCES / IMPORT_ITEMS
 # =============================================================
@@ -58,7 +58,8 @@ tidy_target() {
   local target="$1"
   find "$target" \( -name 'desktop.ini' -o -name 'Thumbs.db' \) -type f -delete 2>/dev/null || true
   find "$target" -name '*:Zone.Identifier' -type f -delete 2>/dev/null || true
-  chmod -R u+rwX "$target" 2>/dev/null || true
+  # drvfs 下拷来的文件常是 0777；只保留属主的读写执行，group/other 全部收回
+  chmod -R u+rwX,go-rwx "$target" 2>/dev/null || true
 }
 
 # 提醒：源里混进了 Windows 二进制/缓存，这类东西拷到 Linux 基本没用
@@ -85,8 +86,8 @@ import_one() {
     rel=".config/$name"
   fi
 
-  # 目标只能落在自己家目录下，防止手误写成绝对路径或 ../..
-  if [[ -z "$rel" || "$rel" == /* || "$rel" == *..* ]]; then
+  # 目标只能落在自己家目录下，防止手误写成绝对路径或路径段里带 ..
+  if [[ -z "$rel" || "$rel" == /* || "/$rel/" == *"/../"* ]]; then
     warn "IMPORT_ITEMS 里的 $item 目标路径不合法（$rel），跳过"
     return 1
   fi

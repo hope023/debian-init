@@ -62,6 +62,9 @@ check_location() {
   case "$VAULT_MOUNT" in
     "$VAULT_CIPHER"/*) die "挂载点不能放在密文目录里面：$VAULT_MOUNT" ;;
   esac
+  case "$VAULT_CIPHER" in
+    "$VAULT_MOUNT"/*) die "密文目录不能放在挂载点里面（挂载后密文会被遮住）：$VAULT_CIPHER" ;;
+  esac
 }
 
 # ---------- 建目录 ----------
@@ -81,8 +84,8 @@ write_config() {
 
   cat >"$HIDE_CFG" <<EOF
 # hide 的路径配置（由 06-vault.sh 生成，别手改；改 config.env 后重跑脚本）
-VAULT_CIPHER="$VAULT_CIPHER"
-VAULT_MOUNT="$VAULT_MOUNT"
+VAULT_CIPHER=$(printf '%q' "$VAULT_CIPHER")
+VAULT_MOUNT=$(printf '%q' "$VAULT_MOUNT")
 EOF
   chmod 600 "$HIDE_CFG"
   ok "已写入 $HIDE_CFG"
@@ -109,8 +112,8 @@ maybe_init() {
     info "VAULT_INIT=$VAULT_INIT，跳过初始化；之后手动执行 hide init"
     return 0
   fi
-  # 密码必须从终端敲，没有终端就问不了，直接跳过（不要卡住 run-all）
-  if [[ ! -t 0 ]]; then
+  # 密码必须从终端敲；输出不是终端时也不初始化，避免 Masterkey 被重定向进日志
+  if [[ ! -t 0 || "$IS_TTY" -ne 1 ]]; then
     info "当前不是交互终端，跳过初始化；之后手动执行 hide init"
     return 0
   fi
@@ -120,7 +123,21 @@ maybe_init() {
     info "跳过初始化；之后手动执行 hide init"
     return 0
   fi
-  "$HIDE_BIN" init --no-mount || { warn "初始化没完成，可稍后重跑 hide init"; return 1; }
+  # gocryptfs -init 会把 Masterkey 打到 stdout；stdout 已被 tee 到日志，
+  # 所以终端里必须绕开日志（fd 3 是 common.sh 保存的原始终端），Masterkey 不落盘
+  warn "接下来会打印 Masterkey：只抄到密码管理器 / 纸上，不要截图、录屏或保存终端输出"
+  read -r -p "准备好后按回车开始（Ctrl-C 取消）..." _ || { info "已取消初始化"; return 0; }
+  local rc=0
+  "$HIDE_BIN" init --no-mount >&3 2>&3 || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    warn "初始化没完成，可稍后重跑 hide init"
+    if [[ -e "$VAULT_CIPHER/gocryptfs.conf" ]]; then
+      warn "注意：gocryptfs.conf 已生成，但 Masterkey 可能没抄到；库内没有数据时可删掉密文目录重建"
+    fi
+    return 1
+  fi
+  # 不要立刻滚到下一步：给用户确认 Masterkey 已抄走的时间
+  read -r -p "确认 Masterkey 已抄好后按回车继续..." _ || true
   ok "密库已创建：$VAULT_CIPHER（挂载用 hide）"
 }
 
@@ -131,12 +148,13 @@ main() {
   fi
 
   require_debian
-  require_user
 
   if [[ "$VAULT_ENABLE" != "1" ]]; then
     info "VAULT_ENABLE=$VAULT_ENABLE，跳过加密密库"
     return 0
   fi
+
+  require_user
 
   section "06 加密密库（gocryptfs）"
   install_pkgs

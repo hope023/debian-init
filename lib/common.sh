@@ -13,8 +13,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APT_MIRROR="${APT_MIRROR:-auto}"
 APT_MIRROR_CANDIDATES="${APT_MIRROR_CANDIDATES:-https://mirrors.aliyun.com https://mirrors.ustc.edu.cn https://deb.debian.org}"
 APT_COMPONENTS="${APT_COMPONENTS:-main contrib non-free non-free-firmware}"
-CACHE_DIR="${CACHE_DIR:-$HOME/.cache/debian-init}"
-LOG_DIR="${LOG_DIR:-$HOME/.local/state/debian-init}"
+CACHE_DIR="${CACHE_DIR:-$SCRIPT_DIR/cache}"
+TMP_DIR="${TMP_DIR:-$SCRIPT_DIR/tmp}"
+LOG_DIR="${LOG_DIR:-$SCRIPT_DIR/logs}"
 NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
 NODE_MIRROR="${NODE_MIRROR:-https://npmmirror.com/mirrors/node/}"
 PYPI_INDEX="${PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}"
@@ -130,12 +131,26 @@ if [[ "$EUID" -eq 0 ]]; then
   exit 1
 fi
 
-mkdir -p "$CACHE_DIR" "$LOG_DIR"
-LOG_FILE="$LOG_DIR/$(basename "${BASH_SOURCE[1]:-setup}" .sh)-$(date +%Y%m%d-%H%M%S).log"
+mkdir -p "$CACHE_DIR" "$LOG_DIR" "$TMP_DIR"
+
+# 每次运行一个独立的临时目录，放在仓库 tmp/ 下；退出时清掉。
+# 这样 mktemp 产生的中间文件不会散落在 /tmp，也不会跨次运行互相干扰。
+RUN_TMP="$(mktemp -d "$TMP_DIR/run-XXXXXX")"
+export TMPDIR="$RUN_TMP"
+
+# 文件名带 PID，避免同一秒内重跑或并发运行时把上一份日志截断
+LOG_FILE="$LOG_DIR/$(basename "${BASH_SOURCE[1]:-setup}" .sh)-$(date +%Y%m%d-%H%M%S)-$$.log"
+# 日志里可能出现 Masterkey、密码提示等敏感内容：只给自己读写
+install -m 600 /dev/null "$LOG_FILE"
+# 本次 apt 索引的“已更新”时间戳，供后续子脚本复用，避免重复 apt update
+APT_STAMP="$LOG_DIR/.apt-index"
 
 # 终端判定必须在重定向之前：exec 到 tee 管道后，stdout/stderr 都不再是 tty
 IS_TTY=0
 [[ -t 1 ]] && IS_TTY=1
+
+# 保留原始终端写端（fd 3）：需要绕开日志的东西（例如 Masterkey）往这里写
+exec 3>&1
 
 exec > >(tee -a "$LOG_FILE") 2>&1
 TEE_PID=$!
@@ -150,6 +165,10 @@ on_exit() {
   if [[ -n "${TEE_PID:-}" ]]; then
     wait "$TEE_PID" 2>/dev/null || true
   fi
+  # 本次运行的临时文件（nvm 包、SDKMAN zip 解压、daemon.json 草稿等）用完即删
+  if [[ -n "${RUN_TMP:-}" && -d "$RUN_TMP" ]]; then
+    rm -rf "$RUN_TMP"
+  fi
 }
 trap on_exit EXIT
 
@@ -158,6 +177,12 @@ if [[ "$IS_TTY" -eq 1 ]]; then
   C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_STEP=$'\033[1;35m'
 else
   C_RESET=''; C_INFO=''; C_OK=''; C_WARN=''; C_ERR=''; C_STEP=''
+fi
+
+# 10 分钟内别的子脚本刚成功跑过 apt update，就直接复用索引
+if [[ "$APT_INDEX_READY" != "1" && -f "$APT_STAMP" ]] \
+   && (( $(date +%s) - $(stat -c %Y "$APT_STAMP" 2>/dev/null || echo 0) < ${APT_INDEX_TTL:-600} )); then
+  APT_INDEX_READY=1
 fi
 
 section() { printf '\n%s==> %s%s\n' "$C_STEP" "$*" "$C_RESET"; }
@@ -227,11 +252,20 @@ require_user() {
 
 # ---------- apt ----------
 apt_update() {
+  # 单独运行 02/03/04/06（没跑过 01）时，APT_MIRROR 可能还是 auto、源也还没切：
+  # 这里先选源并写入，避免拿一个不可达的官方源反复重试后直接失败
+  if [[ "$APT_MIRROR" == "auto" && -n "$CODENAME" ]] && { have curl || have wget; }; then
+    select_apt_mirror
+  fi
+  if [[ -n "$CODENAME" && "$APT_MIRROR" != "auto" ]]; then
+    configure_apt_sources "$CODENAME"
+  fi
   info "更新 APT 索引…"
   local i out
   for i in 1 2 3; do
     if out=$($SUDO apt-get update -q -o Acquire::Retries=2 2>&1); then
       APT_INDEX_READY=1
+      touch "$APT_STAMP" 2>/dev/null || true
       ok "APT 索引已更新"
       return 0
     fi
@@ -244,6 +278,7 @@ apt_update() {
   # 但 Debian 自己的索引已经刷新成功。探测 Debian 源可用就不中断。
   if [[ -n "$CODENAME" ]] && probe_mirror "$APT_MIRROR"; then
     APT_INDEX_READY=1
+    touch "$APT_STAMP" 2>/dev/null || true
     warn "有软件源不可用（多为第三方源），Debian 索引可用，继续"
     return 0
   fi
@@ -470,10 +505,21 @@ Components: $APT_COMPONENTS
 Signed-By: $keyring
 EOF
   else
+    # 已经是「两行 deb，且都指向当前镜像」就不重写，避免每次 apt_update 都改文件
+    if [[ -f "$legacy" ]] \
+       && grep -qF "deb $mirror/debian $codename " "$legacy" 2>/dev/null \
+       && grep -qF "deb $mirror/debian-security $codename-security" "$legacy" 2>/dev/null \
+       && [[ "$(grep -c '^deb ' "$legacy" 2>/dev/null || true)" -eq 2 ]]; then
+      info "软件源已指向 $mirror，跳过"
+      return 0
+    fi
     $SUDO tee "$legacy" >/dev/null <<EOF
 deb $mirror/debian $codename $codename-updates $APT_COMPONENTS
 deb $mirror/debian-security $codename-security $APT_COMPONENTS
 EOF
   fi
+  # 源变了，之前的时间戳作废，下一次安装前必须重新 update
+  rm -f "$APT_STAMP" 2>/dev/null || true
+  APT_INDEX_READY=0
   ok "软件源已切换为 $mirror"
 }
