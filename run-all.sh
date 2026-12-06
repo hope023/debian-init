@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# =============================================================
+# run-all.sh — 依次执行 01/02/03/03-plus/04/05/06
+# 用法：./run-all.sh [--yes] [--no-desktop]
+#   --yes         不逐段询问
+#   --no-desktop  跳过 02-desktop 和 03-apps-plus（WSL / 无图形界面）
+# 说明：WSL 里自动按 --no-desktop 处理；run-wsl-all.sh 是本脚本的简写入口
+# =============================================================
+
+set -Eeuo pipefail
+cd "$(dirname "$0")"
+
+AUTO=0
+NO_DESKTOP=0
+for arg in "$@"; do
+  case "$arg" in
+    --yes|-y) AUTO=1 ;;
+    --no-desktop|--wsl) NO_DESKTOP=1 ;;
+    *) echo "未知参数：$arg（可用 --yes / --no-desktop）" >&2; exit 2 ;;
+  esac
+done
+
+# stdin 不是终端（管道、重定向、CI）时没法逐段询问，必须直接全跑
+if [[ ! -t 0 ]]; then
+  AUTO=1
+fi
+
+# WSL 里没有显示管理器，桌面两步直接跳过
+if grep -qi microsoft /proc/version 2>/dev/null; then
+  NO_DESKTOP=1
+fi
+
+SCRIPTS=(01-base.sh)
+if [[ "$NO_DESKTOP" -eq 0 ]]; then
+  SCRIPTS+=(02-desktop.sh 03-apps.sh 03-apps-plus.sh)
+else
+  SCRIPTS+=(03-apps.sh)
+fi
+SCRIPTS+=(04-docker.sh 05-imports.sh 06-vault.sh)
+
+FAILED_SCRIPTS=()
+
+for script in "${SCRIPTS[@]}"; do
+  if [[ ! -f "$script" ]]; then
+    echo "缺少 $script" >&2
+    exit 1
+  fi
+  if [[ "$AUTO" -ne 1 ]]; then
+    answer=""
+    # read 在 EOF（Ctrl-D / 输入结束）时返回非 0，set -e 下会直接退脚本；这里按默认 Y 处理
+    read -r -p "运行 $script ？[Y/n] " answer || true
+    if [[ "$answer" =~ ^[Nn] ]]; then
+      continue
+    fi
+  fi
+  echo "========== $script =========="
+  if ! bash "$script"; then
+    echo "$script 有失败项，继续后面的脚本" >&2
+    FAILED_SCRIPTS+=("$script")
+  fi
+done
+
+if (( ${#FAILED_SCRIPTS[@]} > 0 )); then
+  echo "以下脚本存在失败项：${FAILED_SCRIPTS[*]}（详见各自日志）" >&2
+  exit 1
+fi
+
+echo "全部脚本执行完毕。"

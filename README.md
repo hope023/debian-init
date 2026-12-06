@@ -1,0 +1,356 @@
+# debian-init — Debian 13 桌面 / WSL 初始化脚本
+
+一套给 **Debian 13（trixie）amd64** 用的初始化脚本：装完系统后按顺序跑一遍，把「基础工具、中文桌面、常用应用、Docker、配置导入、加密密库」配成能直接干活的状态。同一套脚本既能配真机桌面，也能只跑无桌面部分给 WSL 用。
+
+特点：
+
+- **幂等**：重复执行不会重复装包、不会重复写配置；已经满足的步骤会打印「跳过」。
+- **失败不中断**：单个应用装不上只记一条警告，最后汇总；`run-all` 有失败项才以非 0 退出。
+- **全部有中文日志**：每跑一次写一份 `~/.local/state/debian-init/<脚本>-<日期>-<时间>.log`。
+- **不留备份、不留 `.bak`**：脚本直接改目标文件；重跑时按文件覆盖或整体改写，不生成任何副本。
+- **自动处理用户与 sudo、不写死用户名**：root 运行时自动判断用户、配好 sudo 组后以该用户重跑；普通用户缺 sudo 组时自动补。
+
+---
+
+## 一、前提
+
+1. **有一个普通用户**（脚本不创建用户；用户名不用写死在配置里，会自动判断）。
+2. 网络能到 Debian 镜像（默认会自动探测阿里 / 中科大 / 官方源）。
+3. amd64。少数只发 amd64 包的应用（VS Code、微信、Obsidian、FlClash、DBX、Hoppscotch、Helium、Steam、Handy）在别的架构上会被跳过而不是报错。
+
+### sudo 权限：脚本会自动处理，不写死用户名
+
+每个脚本启动时都会先解决「用谁跑、有没有 sudo」：
+
+- **以 root 跑**（WSL 默认就是这样）：自动判断目标用户 —— `TARGET_USER` 环境变量 → `$SUDO_USER` → 第一个 `uid>=1000` 且能登录的用户；然后补 `sudo` 包、`sudo` 组，把该用户加进 `sudo` 组（Debian 默认 `/etc/sudoers` 已有 `%sudo ALL=(ALL:ALL) ALL`，只有在缺失时才写一个 `/etc/sudoers.d/90-debian-init-sudo`），最后**以该用户重跑整个脚本**。所以 `sudo bash run-all.sh` 或 WSL 里直接 `bash run-wsl-all.sh` 都不会把文件写进 `/root`。
+- **以普通用户跑**：检查自己在不在 `sudo` 组；不在但 `sudo` 恰好可用就 `usermod -aG sudo "$USER"` 补上（重新登录后长期生效），完全用不了 `sudo` 才报错并给出用 root 执行的命令。
+
+判断逻辑只用 `$USER`／`id`／`getent`，与用户名无关；机器上有多个普通用户、想指定其中一个时，设 `TARGET_USER=<用户名>` 即可。
+
+```bash
+# 只想确认当前状态（不改任何东西）
+id -nG "$USER"        # 输出里应有 sudo
+getent group sudo     # 例如 sudo:x:27:hope
+```
+
+先探一次 `sudo -n true`（免密就能过就直接用，适合 CI / `wsl -- ...` 这类非交互执行）；免密不通且当前是交互终端时，才 `sudo -v` 让你输一次密码，之后脚本在长任务期间自动保活票据；非交互终端又需要密码则直接报错，不会卡住等待输入。
+
+WSL 里如果不想每次都是 root，可以在 `/etc/wsl.conf` 写 `[user] default=<用户名>` 后 `wsl --terminate Debian`；不写也没关系，root 启动时脚本会自己切到那个普通用户。
+
+---
+
+## 二、快速开始
+
+真机桌面（全新 Debian 13，装完重启进过一次系统即可）：
+
+```bash
+cd ~/debian-init            # 或在任意路径 clone/拷贝本仓库后 cd 进来
+./run-all.sh                # 逐段询问；加 --yes 全自动
+```
+
+WSL / 无桌面环境：
+
+```bash
+./run-wsl-all.sh            # 只跑 01 / 03(base) / 04 / 05 / 06
+./run-all.sh --no-desktop   # 同上，不需要桌面时用这个参数即可
+```
+
+只想补某一节（都可单独跑、可重复跑）：
+
+```bash
+./01-base.sh
+./03-apps.sh                # 基础应用（VS Code / DBX / debs/）
+./03-apps-plus.sh           # 桌面增强应用，WSL 里会被拒绝
+./06-vault.sh               # 加密密库
+```
+
+`run-all.sh` 在 WSL 里会自动跳过 02 和 03-apps-plus；`02-desktop.sh` 自己在 WSL 里也会直接 `die`，防止误装 gdm3。
+
+---
+
+## 三、脚本一览
+
+| 脚本 | 做什么 | WSL | 关键产物 |
+| --- | --- | --- | --- |
+| `01-base.sh` | 换 APT 源、装命令行基础包、Git 身份、nvm+Node LTS、SDKMAN+JDK 8/17/21+Maven、Rust、Python | 跑 | `~/.nvm`、`~/.sdkman`、`~/.cargo`、`~/.bashrc` |
+| `02-desktop.sh` | GNOME + GDM3 + Xorg、显卡/无线固件、中文字体、locale/时区、fcitx5 拼音 | 跳过 | 可登录的图形桌面 |
+| `03-apps.sh` | base 组应用：VS Code、DBX、`debs/` 里的本地包 | 跑 | 开发工具 |
+| `03-apps-plus.sh` | plus 组应用：Firefox、微信、Obsidian、FlClash、Hoppscotch、Helium、Steam、Handy(+模型)、OBS、Timeshift、小工具 | 跳过 | 日常桌面软件 |
+| `04-docker.sh` | docker.io + compose v2 + 镜像加速 + 拉 RuoYi 中间件镜像 | 跑 | `/etc/docker/daemon.json`、4 个镜像 |
+| `05-imports.sh` | 把 `imports/` 里的 App 配置复制到 `~/.config/<名字>` | 跑 | 你的应用配置 |
+| `06-vault.sh` | 装 gocryptfs、建 `~/vault` 密库、安装 `hide` 命令 | 跑 | `~/.local/bin/hide` |
+| `run-all.sh` | 串 01→02→03→03-plus→04→05→06；`--no-desktop` 或 WSL 里自动跳 02/plus | — | 全流程 |
+| `run-wsl-all.sh` | 等价于 `run-all.sh --no-desktop`：01→03→04→05→06 | — | 精简全流程 |
+| `lib/common.sh` | 用户/sudo 自动配置、日志、sudo 保活、apt 封装、下载缓存、GitHub 资源解析、源探测 | — | 公共函数 |
+| `lib/apps.sh` | 13 个 `install_*` 函数 + 分组执行 + 失败汇总 | — | 应用安装库 |
+| `lib/hide.sh` | `hide` 命令的源码，被 06 复制到 `~/.local/bin` | — | 密库命令行 |
+
+---
+
+## 四、每个脚本具体做了什么
+
+### 01-base.sh — 基础环境
+
+1. **补 curl**：系统里没有 curl 时先用现有源装 `ca-certificates curl wget`（不切镜像，先保证能下载）。
+2. **选源**：`APT_MIRROR=auto` 时依次探测候选镜像的 `dists/<codename>/Release`，第一个通的写进 `/etc/apt/sources.list.d/debian.sources`（deb822 格式，带 `main contrib non-free non-free-firmware`）。`apt update` 失败会按候选列表逐个回退。
+3. **基础包**：`git unzip zip tar xz-utils jq tree htop less vim nano bash-completion man-db locales tzdata rsync build-essential pkg-config libssl-dev`（全部 `--no-install-recommends`）。
+4. **Git**：写 `user.name` / `user.email` / `init.defaultBranch=main`。
+5. **Node**：下载 nvm 到 `~/.nvm`（GitHub 不通时退 gitee 镜像脚本），装 LTS、`nvm alias default lts/*`、npm 换 npmmirror。
+6. **Java**：SDKMAN 用官方 zip 解压到 `~/.sdkman`（不走安装脚本、不请求 `api.sdkman.io` 的候选列表），然后 `sdk install java <Temurin 8/17/21>` + `sdk install maven`。**SDKMAN 或 api 不可达时只警告、不兜底**——这是有意为之，避免装出半套 JDK。`SET_DEFAULT_JAVA=1` 时把默认 JDK 拉到 8。
+7. **Rust**：直接下 `rustup-init` 二进制（static.rust-lang.org，失败换中科大），带 `rustfmt`/`clippy`；写 `~/.cargo/config.toml` 把 crates.io 指向 rsproxy（不通则中科大）。
+8. **Python**：`python3 python3-pip python3-venv python3-dev pipx`，pip 全局 index 换阿里，`pipx ensurepath`。
+9. **shell 配置**：向 `~/.bashrc` 追加 nvm / SDKMAN / cargo 的 source 行（用 `ensure_line`，已有就不重复写）。
+
+### 02-desktop.sh — 桌面环境
+
+1. **GNOME**：`gnome-core gnome-tweaks gnome-shell-extension-manager network-manager-gnome xdg-user-dirs gnome-color-manager gnome-remote-desktop xserver-xorg x11-xkb-utils desktop-base at-spi2-core zenity`，另装 `firmware-linux`（non-free-firmware 里的显卡/无线固件，缺了会没 WiFi / 显卡驱动）。因为脚本统一用 `--no-install-recommends`，`xserver-xorg` 与 `gnome-color-manager`、`gnome-remote-desktop` 必须显式装（`gnome-core` 的 Depends 已含 gnome-terminal、baobab、evince）。装之前用 `debconf-set-selections` 预选 gdm3，避免弹「默认显示管理器」对话框。
+2. **字体**：`fonts-noto-cjk`、`-extra`、`fonts-noto-color-emoji`、`fonts-jetbrains-mono`、`fonts-liberation2`。
+3. **locale / 时区**：打开 `/etc/locale.gen` 里 `zh_CN.UTF-8`、`locale-gen`、`update-locale LANG=...`、`timedatectl set-timezone Asia/Shanghai`。
+4. **fcitx5**：`fcitx5 fcitx5-chinese-addons im-config`（拼音引擎在 addons 里），前端包（gtk3/gtk4/qt5/qt6/config-qt）单独 `apt_install_optional`——这些包名在版本间有出入，缺了只警告。`im-config -n fcitx5`，并在 `/etc/environment` 写 `GTK_IM_MODULE=fcitx`、`QT_IM_MODULE=fcitx`、`XMODIFIERS=@im=fcitx`、`SDL_IM_MODULE=fcitx`。
+5. **输入法默认项**：写 `~/.config/fcitx5/profile`（拼音为 `DefaultIM`）和 `~/.config/autostart/fcitx5.desktop`——fcitx5 包不自带 autostart，Wayland 下 im-config 的钩子也不够。
+6. **外观**：有图形会话（`DBUS_SESSION_BUS_ADDRESS` 存在）时才 `gsettings` 设字体；`GNOME_DARK_MODE=1` 才切深色。
+
+### 03-apps.sh / 03-apps-plus.sh — 应用
+
+两个脚本都是薄入口，逻辑全在 `lib/apps.sh`，分组清单在 `config.env`：
+
+- `APPS_BASE` 默认 `vscode dbx local_debs` —— 桌面和 WSL 都装。
+- `APPS_PLUS` 默认 `firefox wechat obsidian flclash hoppscotch helium steam handy handy_model obs timeshift extras` —— 要图形界面或与宿主机重复，只在真机装。
+
+名字就是 `install_<名字>` 函数名，写错只会警告跳过。想换边（比如把 `helium` 弄进 WSL），改这两行字就行。
+
+| 名字 | 装什么 | 来源 |
+| --- | --- | --- |
+| `vscode` | VS Code | 先看 `debs/` 里有没有 `code_*.deb`，再试 `VSCODE_DEB_URL`，再试微软 APT 源 |
+| `dbx` | DBX | GitHub `t8y2/dbx` 最新 amd64 deb（没有稳定版则退 beta） |
+| `local_debs` | `debs/*.deb` 全装 | 本地，跳过已装的同版本 |
+| `firefox` | Firefox ESR + 中文语言包 | Debian 仓库 |
+| `wechat` | 微信 Linux 版 | 腾讯 `dldir1.qq.com` |
+| `obsidian` | Obsidian | GitHub 最新 deb |
+| `flclash` | FlClash | GitHub 最新 deb |
+| `hoppscotch` | Hoppscotch Desktop | GitHub 最新 deb |
+| `helium` | Helium 浏览器 | GitHub 最新 deb |
+| `steam` | Steam | `contrib` 里的 `steam-installer` + `steam-devices`，先 `dpkg --add-architecture i386` |
+| `handy` | Handy 语音输入 | GitHub 最新 deb |
+| `handy_model` | Handy 的 Whisper 模型 | `blob.handy.computer` 预下载到 `~/.local/share/com.pais.handy/models` |
+| `obs` | OBS Studio | Debian 仓库 |
+| `timeshift` | Timeshift + `pkexec` | Debian 仓库（图形化提权要用 pkexec） |
+| `extras` | `flameshot`、`gnome-shell-extension-appindicator` | Debian 仓库 |
+
+`handy_model` 由 `HANDY_MODEL` 控制：`turbo`（1.5G，多语种含中文，默认）/ `medium` / `small` / `parakeet`（731M，仅英文）/ `none`（不预下载）。
+
+### 04-docker.sh — Docker 与 RuoYi 中间件
+
+1. 装 `docker.io docker-cli docker-compose docker-buildx`（用 Debian 自带包，不引入 docker-ce 源；trixie 的 `docker-compose` 已是 v2）。**`docker-cli` 必须显式写**：trixie 把 CLI 拆出去了，`docker.io` 里只有 Recommends，脚本用 `--no-install-recommends` 不会带进来，漏了就只剩 `dockerd` 没有 `docker` 命令。
+2. 启动服务：有 systemd（`/proc/1/comm` 就是 `systemd`）就 `systemctl enable --now docker`，没有（WSL 未开 systemd）时退到 `service docker start`。把当前用户加进 `docker` 组（要重新登录才免 sudo；脚本内部拉镜像一律走 `sudo docker`，不受影响）。
+3. 写 `/etc/docker/daemon.json`：`registry-mirrors=[DOCKER_MIRROR]`（默认 `https://docker.m.daocloud.io`），日志 `json-file`、50m×3。直接写一份新的，内容与现有文件相同就不重启 Docker。
+4. 拉 `mysql:5.7`、`redis`、`nacos/nacos-server:v3.0.2`、`nginx`（标签和 RuoYi-Cloud 的 compose 对齐，要钉版本请先改 compose）。
+5. 打印后续步骤：建库 `ry-cloud`/`ry-config`、导入 3 个 sql、`docker compose up -d`。并提醒**别把项目放 `/mnt/d` 上跑 MySQL**（NTFS 权限会让数据目录启动失败）。
+
+### 05-imports.sh — 软件配置导入
+
+见下面第六节。
+
+### 06-vault.sh — 加密密库
+
+见下面第七节。
+
+---
+
+## 五、配置：`config.env`
+
+所有变量都能被同名环境变量覆盖（`APT_MIRROR=xxx ./01-base.sh` 这种写法有效）。逐项说明见文件里的注释，这里只给重点：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `APT_MIRROR` | `auto` | 写死某个镜像（如 `https://mirrors.ustc.edu.cn`）或自动探测 |
+| `APT_MIRROR_CANDIDATES` | 阿里 中科大 官方 | 自动探测顺序，`apt update` 失败也按这个回退 |
+| `APT_COMPONENTS` | main contrib non-free non-free-firmware | `contrib` 是 Steam 所在区 |
+| `TARGET_USER` | 空 | 空 = 自动判断（`$SUDO_USER` → 第一个 uid>=1000 用户）；多个普通用户时指定 |
+| `GIT_USER_NAME` / `GIT_USER_EMAIL` | hope02 / 邮箱 | 留空则不动已有 git 配置 |
+| `SYSTEM_LANG` / `SYSTEM_TIMEZONE` | zh_CN.UTF-8 / Asia/Shanghai | 02 用 |
+| `NPM_REGISTRY` / `NODE_MIRROR` / `PYPI_INDEX` / `RUSTUP_DIST_SERVER` | 国内镜像 | 换网络时优先改这几个 |
+| `NVM_VERSION` | `v0.40.3` | nvm 版本；GitHub 不通时脚本会退到 gitee 镜像脚本 |
+| `GNOME_DARK_MODE` | 0 | 1 = 深色 |
+| `CACHE_DIR` | `~/.cache/debian-init` | 下载缓存；想整包带走可改成 `$SCRIPT_DIR/debs` |
+| `LOG_DIR` | `~/.local/state/debian-init` | 日志目录 |
+| `FORCE_DOWNLOAD` | 0 | 1 = 忽略缓存重下 |
+| `GITHUB_TOKEN` | 空 | 匿名 API 只有 60 次/小时，装一圈容易撞限流 |
+| `SET_DEFAULT_JAVA` | 1 | 1 = SDKMAN 默认 JDK 设成 8；0 = 不动 |
+| `DOCKER_MIRROR` | daocloud | Docker Hub 直连不通时的加速器 |
+| `RUOYI_DIR` | `~/projects/RuoYi-Cloud` | 04 只用来打印提示；WSL 下自动找 `/mnt/d/projects/RuoYi-Cloud` |
+| `VSCODE_DEB_URL` / `WECHAT_DEB_URL` | 空 | 覆盖默认下载地址 |
+| `APPS_BASE` / `APPS_PLUS` | 见上表 | 应用分组 |
+| `STEAM_AUTOSTART` | 0 | 0 = 脚本写一份 `Hidden=true` 屏蔽 Steam 自启；1 = 不干预 |
+| `IMPORT_SOURCES` | `$SCRIPT_DIR/imports` | 配置源目录，可写多个（含 `/mnt/d/...`） |
+| `IMPORT_ITEMS` | `com.dbx.app` | 要导入的目录，`名字` 或 `名字=相对家目录的路径` |
+| `IMPORT_SKIP` | 空 | 复制时排除的通配符（见第六节） |
+| `VAULT_ENABLE` | 1 | 0 = 不装密库 |
+| `VAULT_CIPHER` / `VAULT_MOUNT` | `~/.local/share/hide/cipher` / `~/vault` | 见第七节 |
+| `VAULT_INIT` | 1 | 交互终端里问一句要不要现在建库 |
+| `HANDY_MODEL` | turbo | 见 03 表格 |
+
+---
+
+## 六、软件配置导入（05）
+
+### 它是怎么找的
+
+1. 在 `IMPORT_SOURCES`（默认仓库里的 `imports/`，可写多个，比如 `/mnt/d/hope/AppData/Roaming`）里按**文件夹名**找源目录。
+2. `IMPORT_ITEMS` 每项一项：
+   - `com.dbx.app` → 目标 `~/.config/com.dbx.app`
+   - `Steam=.local/share/Steam` → 目标 `~/ .local/share/Steam`（目标不在 `~/.config` 时用等号指定，路径相对家目录，不能写绝对路径、不能带 `..`）
+3. 目标目录不存在就直接建；已存在则按文件合并覆盖（不做整目录替换，也不留备份）。
+4. 复制后清理 `desktop.ini`、`Thumbs.db`、`*:Zone.Identifier`，再 `chmod -R u+rwX`（drvfs 下一律 0777，不修等于把配置摊给全机读）。
+5. `IMPORT_SKIP` 里列的通配符会被删掉：带 `/` 的按相对路径匹配（`*/plugins/.runtime/*`），不带的按文件名匹配（`*.zip`、`jre-*`）。同时会对残留的 `*.exe`/`*.dll`/`*.zip`/`jre-*`/`*-wal`/缓存目录打一条提醒。
+
+### 你已经丢进 `imports/` 的三个目录，能用，但别整目录搬
+
+先说结论：**有用，但只有少数文件有用。**这三个目录是从 Windows 直接拷来的，里面混着 Windows 二进制、缓存、日志、锁文件和凭据；整目录复制会把垃圾一起带进 Linux，而且很可能让 App 认为「这个库是坏的」。
+
+逐个看（`imports/` 下现成内容）：
+
+| 目录 | 值得带 | 别带 | 说明 |
+| --- | --- | --- | --- |
+| `com.dbx.app` | `dbx.db`（连接/插件数据，SQLite） | `agent/jre-21`（Windows JRE）、`plugins/.runtime`、`*.log`、`*-wal`/`*-shm`、`secret.key.bak-*`、`mcp-http-token` | WAL/SHM 是运行时事务文件，必须在 Windows 端退出 DBX 后一起拷才一致；`secret.key` 是加密连接密码用的，若 Linux 端读不出已保存的密码，再把 `secret.key` 单独带过去试 |
+| `ai.l0ng.openidea` | `settings.toml` | `recent.json`、`.window-state.json`（Windows 盘符路径 + 窗口坐标）、`plugins/market-index.json`（1MB 缓存）、`git-credentials.json`（凭据）、`*.lock`、`consoles/`、`scratches/` | 带过去只会出现「项目不存在」和多余缓存 |
+| `io.hoppscotch.desktop` | 基本没有可直接用的 | `bundles/hoppscotch.zip`（35M Windows 包）、`cache/`、`temp/`、`backup/` | 它的请求集合在浏览器存储（IndexedDB）里，跨平台不一定能读；用 App 自带的备份/账号同步更稳 |
+
+**更稳的做法（推荐）**：先在 Linux 上把 App 跑一次，让它生成原生配置目录，然后**只覆盖单个数据文件**（比如把 `dbx.db` 拷到 `~/.config/com.dbx.app/dbx.db`），而不是整目录替换。
+
+**想现在就用脚本导**：把 `IMPORT_ITEMS` 收窄并配好 `IMPORT_SKIP`，例如只导 DBX 且挡掉垃圾：
+
+```bash
+IMPORT_ITEMS="com.dbx.app"
+IMPORT_SKIP="*-wal *-shm agent/jre-* plugins/.runtime/* *.log *secret.key.bak-* mcp-http-token"
+```
+
+然后 `./05-imports.sh`。若之后想导入 OpenIDEA，建议只留 settings：
+
+```bash
+# 手动挑文件，比整目录可靠
+mkdir -p ~/.config/ai.l0ng.openidea
+cp imports/ai.l0ng.openidea/settings.toml ~/.config/ai.l0ng.openidea/
+```
+
+`imports/README.md` 里有同样的清单，放文件前先看一眼。
+
+---
+
+## 七、加密密库（06 / gocryptfs）
+
+### 为什么放家目录
+
+```
+~/.local/share/hide/cipher   密文（700，文件名全是乱码，gocryptfs.conf 在这）
+~/vault                      明文挂载点（700，卸载后是空目录）
+```
+
+数据跟着用户走：备份只拷密文目录，挂载/卸载不需要 root，也不占系统目录（系统升级、清理、快照都不会碰它）。
+
+### 装了什么
+
+- `gocryptfs` + `fuse3`（非 root 挂载 FUSE 靠 `fusermount3`）。
+- `~/.local/bin/hide`（源码是 `lib/hide.sh`，每次跑 06 都覆盖安装，保证命令与仓库同版本）。
+- `~/.config/hide/config`（600）：只存两个路径，改路径改 `config.env` 重跑 06，命令里没有写死路径。
+
+### 怎么用
+
+```bash
+hide init        # 首次建库：设密码，打印 Masterkey —— 抄到密码管理器/纸上
+hide init -n     # 只建库不挂载（脚本用的就是这个）
+hide             # 挂载（前台运行，Ctrl-C / 关终端 = 卸载）
+hide -u          # 卸载
+hide st          # 状态 + 密文占用
+hide passwd      # 改密码（先卸载）
+hide check       # gocryptfs -fsck 完整性检查（先卸载）
+hide path        # 打印两个路径
+```
+
+**Masterkey 不落盘、密码不落盘**，这是刻意的：所以**不做开机自动挂载**。自动挂载就得把密码或 keyfile 存在磁盘上，等于把加密的意义抹掉。要常驻就把 `hide` 挂在 tmux/screen 里；关机/重启后重新 `hide` 输密码即可。
+
+`VAULT_INIT=1` 且当前是交互终端时，06 会在建完目录后问一句「现在初始化？」，答 Y 就走 `hide init --no-mount`（不挂载、不阻塞）；非交互（管道、`run-all --yes`）自动跳过，之后手动 `hide init`。
+
+### Steam 自启为什么不是「只能手动关」
+
+Steam 的自启就是 `~/.config/autostart/steam.desktop` 这一个文件，`STEAM_AUTOSTART=0`（默认）时 03-apps-plus 会写一份：
+
+```
+[Desktop Entry]
+Type=Application
+Name=Steam
+Exec=steam -silent
+Hidden=true
+X-GNOME-Autostart-enabled=false
+```
+
+GNOME 认 `Hidden=true`，等于替你在「设置 - 界面 - Run Steam when my computer starts」里取消勾选，不需要手动点。`STEAM_AUTOSTART=1` 则删掉这份屏蔽项，把选择权交回 Steam。
+
+注意：Steam 客户端**自己重写**这个文件时（比如你在它设置里又勾上），屏蔽会失效，重跑一次 `03-apps-plus.sh` 即可恢复。
+
+---
+
+## 八、装完多出来的「高级网络配置 / 优化 / htop」
+
+这三个都是脚本装的包带来的，不是额外的插件市场：
+
+| 你看到的 | 实际是 | 从哪来 |
+| --- | --- | --- |
+| 高级网络配置（Advanced Network Configuration） | `nm-connection-editor` | 随 02 的 `network-manager-gnome` 一起进来，用来编辑有线/无线/VPN 连接 |
+| 优化（Tweaks） | `gnome-tweaks` | 02 显式安装，调字体、主题、窗口按钮、扩展 |
+| htop | `htop` | 01 基础包列表里，比 `top` 好用的进程查看器 |
+
+想精简就从 02 的安装列表里去掉 `gnome-tweaks` / `network-manager-gnome`，从 01 去掉 `htop`；不影响其他步骤。
+
+---
+
+## 九、日志、缓存与重跑
+
+- 日志：`~/.local/state/debian-init/<脚本名>-<YYYYmmdd-HHMMSS>.log`，终端输出同时进日志（`tee`）。
+- 缓存：`~/.cache/debian-init/`，放 GitHub 下来的 deb、`rustup-init`、SDKMAN zip、Handy 模型等。删掉就等于重下。
+- 重跑：所有脚本都可重复执行。已装的包 `apt` 自己跳过；`.bashrc` 用 `ensure_line` 只追加缺的行，`/etc/environment` 用 `ensure_kv` 按 key 改写；05 按文件合并覆盖；06 每次重写 `~/.config/hide/config`；密库已有 `gocryptfs.conf` 就不重建。
+- 想强制重下：`FORCE_DOWNLOAD=1 ./03-apps-plus.sh`。
+
+---
+
+## 十、网络现状与失败处理
+
+实测（2026-12，公司网络）：
+
+- 可用：阿里云、中科大镜像；`dldir1.qq.com`（微信）；`blob.handy.computer`（Handy 模型）。
+- 不可用：清华源（403）、`deb.debian.org`、`packages.microsoft.com`、`api.sdkman.io`。
+
+所以：
+
+- APT 默认先试阿里/中科大，官方源放最后。
+- VS Code 优先走 `update.code.visualstudio.com` 直链，失败才退微软 APT 源。
+- SDKMAN 走官方 zip 解压，避免依赖 `api.sdkman.io`；但 `sdk install java` 仍要访问 api，不通时只警告、不装半套 JDK——挂代理后重跑 `01-base.sh` 即可。
+- GitHub API 匿名 60 次/小时，装一圈应用容易撞限流，建议配 `GITHUB_TOKEN`。
+
+单步失败不影响后续：`lib/apps.sh` 每个应用 `run_step` 包一层，失败记进汇总，脚本最后返回非 0；`run-all.sh` / `run-wsl-all.sh` 会继续跑后面的脚本，最后统一报「哪些脚本有失败项」。
+
+---
+
+## 十一、目录结构
+
+```
+debian-init/
+├── 01-base.sh              基础环境
+├── 02-desktop.sh           GNOME 桌面 + 中文输入法
+├── 03-apps.sh              base 组应用入口
+├── 03-apps-plus.sh         plus 组应用入口
+├── 04-docker.sh            Docker + RuoYi 中间件镜像
+├── 05-imports.sh           软件配置导入
+├── 06-vault.sh             gocryptfs 加密密库
+├── run-all.sh              全流程（--no-desktop 跳 02/plus）
+├── run-wsl-all.sh          WSL 入口 = run-all.sh --no-desktop
+├── config.env              所有可调项（带注释）
+├── lib/
+│   ├── common.sh           日志 / sudo / apt / 下载 / GitHub
+│   ├── apps.sh             应用安装函数库
+│   └── hide.sh             hide 命令源码
+├── debs/                   放本地 deb，03 会顺带装
+├── imports/                放要导入的 App 配置目录
+│   └── README.md           什么值得导入 / 什么别带
+└── README.md               本文件
+```

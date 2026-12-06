@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+# =============================================================
+# lib/common.sh — 公共函数库
+# 由 01-base.sh / 02-desktop.sh / 03-apps.sh source，不单独运行
+# 提供：日志、sudo 保活、apt 封装、下载缓存、GitHub 资源解析
+# =============================================================
+
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# ---------- 默认值（config.env 中的同名变量会覆盖） ----------
+APT_MIRROR="${APT_MIRROR:-auto}"
+APT_MIRROR_CANDIDATES="${APT_MIRROR_CANDIDATES:-https://mirrors.aliyun.com https://mirrors.ustc.edu.cn https://deb.debian.org}"
+APT_COMPONENTS="${APT_COMPONENTS:-main contrib non-free non-free-firmware}"
+CACHE_DIR="${CACHE_DIR:-$HOME/.cache/debian-init}"
+LOG_DIR="${LOG_DIR:-$HOME/.local/state/debian-init}"
+NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
+NODE_MIRROR="${NODE_MIRROR:-https://npmmirror.com/mirrors/node/}"
+PYPI_INDEX="${PYPI_INDEX:-https://mirrors.aliyun.com/pypi/simple/}"
+RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://rsproxy.cn}"
+GIT_USER_NAME="${GIT_USER_NAME:-}"
+GIT_USER_EMAIL="${GIT_USER_EMAIL:-}"
+NVM_VERSION="${NVM_VERSION:-v0.40.3}"
+FORCE_DOWNLOAD="${FORCE_DOWNLOAD:-0}"
+SYSTEM_LANG="${SYSTEM_LANG:-zh_CN.UTF-8}"
+SYSTEM_TIMEZONE="${SYSTEM_TIMEZONE:-Asia/Shanghai}"
+GNOME_DARK_MODE="${GNOME_DARK_MODE:-0}"
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+
+SUDO=""
+CODENAME=""
+ARCH=""
+TEE_PID=""
+SUDO_KEEPALIVE_PID=""
+# 本次进程是否已经成功跑过 apt update（0 = 还没有，apt_install 会先补一次）
+APT_INDEX_READY="${APT_INDEX_READY:-0}"
+
+if [[ -f "$SCRIPT_DIR/config.env" ]]; then
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/config.env"
+fi
+
+# ---------- 普通用户与 sudo（统一在这里处理，不写死用户名） ----------
+# 仓库里所有脚本都以普通用户运行：家目录、日志、~/.config 都落在该用户名下。
+# 但真机/WSL 里经常是 root 在跑，所以：
+#   · root       → 自动判断用户名，确保 sudo 已装、该用户在 sudo 组，然后以该用户重跑自己
+#   · 非 root    → 检查是否在 sudo 组；不在且 sudo 可用就补组，补不了就明确报错
+# 用户名判断顺序：TARGET_USER 环境变量 → SUDO_USER → 第一个 uid>=1000 且能登录的用户
+detect_target_user() {
+  local u
+  if [[ -n "${TARGET_USER:-}" ]]; then
+    printf '%s\n' "$TARGET_USER"
+    return 0
+  fi
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    printf '%s\n' "$SUDO_USER"
+    return 0
+  fi
+  u="$(getent passwd 2>/dev/null | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /nologin|false/ {print $1; exit}')"
+  [[ -n "$u" ]] && printf '%s\n' "$u"
+}
+
+# root 身份下给目标用户配好 sudo：装 sudo 包、补 sudo 组、补 %sudo 规则
+grant_sudo_to_user() {
+  local u="$1"
+  # 极简安装可能没带 sudo
+  if ! command -v sudo >/dev/null 2>&1; then
+    printf '[信息] 未找到 sudo，先安装…\n'
+    DEBIAN_FRONTEND=noninteractive apt-get update -q >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q sudo >/dev/null 2>&1 || return 1
+  fi
+
+  getent group sudo >/dev/null 2>&1 || groupadd sudo
+
+  # Debian 默认 /etc/sudoers 里就有 "%sudo ALL=(ALL:ALL) ALL"；
+  # 没有时才写一个 drop-in（不直接改 /etc/sudoers，避免改坏主文件）
+  if ! grep -qE '^[[:space:]]*%sudo[[:space:]]' /etc/sudoers 2>/dev/null; then
+    if printf '%%sudo ALL=(ALL:ALL) ALL\n' >/etc/sudoers.d/90-debian-init-sudo \
+       && chmod 0440 /etc/sudoers.d/90-debian-init-sudo \
+       && visudo -c -f /etc/sudoers.d/90-debian-init-sudo >/dev/null 2>&1; then
+      printf '[信息] 已写入 /etc/sudoers.d/90-debian-init-sudo（%%sudo 规则）\n'
+    else
+      rm -f /etc/sudoers.d/90-debian-init-sudo
+      printf '[警告] 写 sudo 规则失败，请手动确认 /etc/sudoers 里有 %%sudo 规则\n' >&2
+      return 1
+    fi
+  fi
+
+  usermod -aG sudo "$u" || return 1
+  printf '[信息] 已把 %s 加入 sudo 组\n' "$u"
+}
+
+# 以目标用户重跑当前脚本：保留参数、保留工作目录（runuser 不 chdir）
+reexec_as_target_user() {
+  local u="$1" home
+  home="$(getent passwd "$u" | cut -d: -f6)"
+  [[ -n "$home" && -d "$home" ]] || {
+    printf '[错误] 用户 %s 的家目录不存在：%s\n' "$u" "${home:-（空）}" >&2
+    exit 1
+  }
+  command -v runuser >/dev/null 2>&1 || {
+    printf '[错误] 缺少 runuser（util-linux），请手动执行：su - %s 后重跑本脚本\n' "$u" >&2
+    exit 1
+  }
+  printf '[信息] 当前是 root：已为 %s 配好 sudo，改以该用户重跑本脚本\n' "$u"
+  exec runuser -u "$u" -- env \
+    HOME="$home" USER="$u" LOGNAME="$u" \
+    PATH="/usr/local/bin:/usr/bin:/bin:$home/.local/bin" \
+    DEBIAN_INIT_REEXEC=1 \
+    bash "$SCRIPT_DIR/$(basename "$0")" "$@"
+}
+
+if [[ "$EUID" -eq 0 ]]; then
+  # 防止 runuser 没真正切换身份时无限重跑
+  if [[ "${DEBIAN_INIT_REEXEC:-0}" == "1" ]]; then
+    printf '[错误] 已尝试以普通用户重跑，但当前仍是 root；请手动 su - <用户名> 后执行\n' >&2
+    exit 1
+  fi
+  target_user="$(detect_target_user)"
+  if [[ -z "$target_user" ]]; then
+    printf '[错误] 找不到可用的普通用户：先 adduser <用户名>，或用 TARGET_USER=<用户名> 指定\n' >&2
+    exit 1
+  fi
+  grant_sudo_to_user "$target_user" || {
+    printf '[错误] 无法为 %s 配置 sudo（安装 sudo 或写 sudo 规则失败）\n' "$target_user" >&2
+    exit 1
+  }
+  reexec_as_target_user "$target_user" "$@"
+  exit 1
+fi
+
+mkdir -p "$CACHE_DIR" "$LOG_DIR"
+LOG_FILE="$LOG_DIR/$(basename "${BASH_SOURCE[1]:-setup}" .sh)-$(date +%Y%m%d-%H%M%S).log"
+
+# 终端判定必须在重定向之前：exec 到 tee 管道后，stdout/stderr 都不再是 tty
+IS_TTY=0
+[[ -t 1 ]] && IS_TTY=1
+
+exec > >(tee -a "$LOG_FILE") 2>&1
+TEE_PID=$!
+
+# 退出时先关掉自己的 stdout/stderr，等 tee 把缓冲写完再退出，
+# 否则 die / 最后一行提示可能来不及落盘，日志和终端都看不到
+on_exit() {
+  if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]]; then
+    kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+  fi
+  exec 1>&- 2>&-
+  if [[ -n "${TEE_PID:-}" ]]; then
+    wait "$TEE_PID" 2>/dev/null || true
+  fi
+}
+trap on_exit EXIT
+
+if [[ "$IS_TTY" -eq 1 ]]; then
+  C_RESET=$'\033[0m'; C_INFO=$'\033[36m'; C_OK=$'\033[32m'
+  C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_STEP=$'\033[1;35m'
+else
+  C_RESET=''; C_INFO=''; C_OK=''; C_WARN=''; C_ERR=''; C_STEP=''
+fi
+
+section() { printf '\n%s==> %s%s\n' "$C_STEP" "$*" "$C_RESET"; }
+info()    { printf '%s[信息]%s %s\n' "$C_INFO" "$C_RESET" "$*"; }
+ok()      { printf '%s[完成]%s %s\n' "$C_OK" "$C_RESET" "$*"; }
+warn()    { printf '%s[警告]%s %s\n' "$C_WARN" "$C_RESET" "$*" >&2; }
+die()     { printf '%s[错误]%s %s\n' "$C_ERR" "$C_RESET" "$*" >&2; exit 1; }
+
+trap 'warn "命令失败：${BASH_COMMAND}（第 ${LINENO} 行）"' ERR
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# 提示缺失的命令，但不中断（单个脚本被独立运行时用）
+require_cmd() {
+  local c
+  for c in "$@"; do
+    have "$c" || warn "缺少命令 $c，建议先运行 01-base.sh"
+  done
+}
+
+# ---------- 环境检查 ----------
+require_debian() {
+  [[ -r /etc/os-release ]] || die "读不到 /etc/os-release"
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  if [[ "${ID:-}" != "debian" ]]; then
+    die "本脚本只支持 Debian，当前系统：${PRETTY_NAME:-未知}"
+  fi
+  CODENAME="${VERSION_CODENAME:-}"
+  [[ -n "$CODENAME" ]] || die "无法识别 Debian 版本代号（VERSION_CODENAME）"
+  ARCH="$(dpkg --print-architecture)"
+  info "系统：${PRETTY_NAME:-Debian}（$CODENAME / $ARCH）"
+}
+
+require_user() {
+  # root 的情况已经在 common.sh 加载时处理过（自动配 sudo 并以普通用户重跑）；
+  # 走到这里还发现是 root，说明重跑失败，直接停下。
+  [[ "$EUID" -ne 0 ]] || die "当前仍是 root：请手动 su - <用户名> 后重跑，或用 TARGET_USER=<用户名> bash 本脚本"
+
+  # 普通用户但不在 sudo 组：sudo 可用就顺手补组，不可用就要用户先修
+  if ! id -nG "$USER" 2>/dev/null | tr ' ' '\n' | grep -qx sudo; then
+    if have sudo && sudo -n true 2>/dev/null; then
+      sudo usermod -aG sudo "$USER" || warn "把 $USER 加入 sudo 组失败"
+      warn "已把 $USER 加入 sudo 组，重新登录后长期生效"
+    else
+      die "$USER 不在 sudo 组，且现在用不了 sudo。用 root 执行一次：usermod -aG sudo $USER（Debian 默认已有 %sudo 规则），重新登录后再跑；也可以在 WSL 里直接以 root 运行本脚本，它会自动配好 sudo 并以 $USER 重跑"
+    fi
+  fi
+
+  have sudo || die "未找到 sudo：用 root 执行 apt install -y sudo && usermod -aG sudo $USER"
+  # sudo -v 即使配了 NOPASSWD 也会要密码，非交互场景会卡死；先探 -n，再决定要不要问密码
+  if sudo -n true 2>/dev/null; then
+    :
+  elif [[ -t 0 ]]; then
+    sudo -v || die "sudo 授权失败（需要输密码就在这里输）"
+  else
+    die "sudo 需要密码，但当前不是交互终端。先在终端里执行 sudo -v，或者给 $USER 配 NOPASSWD 后再运行"
+  fi
+  SUDO="sudo"
+  # 长任务期间保持 sudo 票据有效（退出时由 on_exit 统一清理）
+  # 必须丢弃 stdout/stderr：否则它的 sleep 子进程会一直握着 tee 的管道写端，
+  # on_exit 里 wait tee 就会卡到 sleep 结束（最长 60 秒）
+  ( while true; do sudo -n true 2>/dev/null || exit; sleep 60; done ) >/dev/null 2>&1 &
+  SUDO_KEEPALIVE_PID=$!
+  ok "sudo 已授权（$USER）"
+}
+
+# ---------- apt ----------
+apt_update() {
+  info "更新 APT 索引…"
+  local i out
+  for i in 1 2 3; do
+    if out=$($SUDO apt-get update -q -o Acquire::Retries=2 2>&1); then
+      APT_INDEX_READY=1
+      ok "APT 索引已更新"
+      return 0
+    fi
+    warn "apt update 失败（第 $i 次），3 秒后重试"
+    # 只打印错误/警告行，避免整段输出刷屏
+    printf '%s\n' "$out" | grep -E '^(E|W|错误|警告):' | head -20 | sed 's/^/  /' >&2 || true
+    sleep 3
+  done
+  # 常见情况是第三方源（vscode/docker/自定义 list）挂掉，apt-get update 整体返回非 0，
+  # 但 Debian 自己的索引已经刷新成功。探测 Debian 源可用就不中断。
+  if [[ -n "$CODENAME" ]] && probe_mirror "$APT_MIRROR"; then
+    APT_INDEX_READY=1
+    warn "有软件源不可用（多为第三方源），Debian 索引可用，继续"
+    return 0
+  fi
+  warn "apt update 连续失败，当前镜像 $APT_MIRROR"
+  return 1
+}
+
+# 单独运行 02/03 时，若索引里查不到包就先更新
+ensure_apt_index() {
+  if ! apt-cache show "$1" >/dev/null 2>&1; then
+    apt_update || die "APT 索引更新失败：检查网络或 config.env 里的镜像设置"
+  fi
+}
+
+apt_install() {
+  # 单独运行 02/03/04/06 时索引可能是空的；本次进程第一次安装前补一次 apt update
+  if [[ "${APT_INDEX_READY:-0}" != "1" ]]; then
+    apt_update || die "APT 索引更新失败：检查网络或 config.env 里的镜像设置"
+  fi
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
+    -o Dpkg::Options::=--force-confdef \
+    -o Dpkg::Options::=--force-confold \
+    --no-install-recommends "$@"
+}
+
+# 批量安装，个别包不存在时逐个重试，失败只警告不中断
+apt_install_optional() {
+  if apt_install "$@" 2>/dev/null; then
+    return 0
+  fi
+  warn "批量安装失败，逐个尝试：$*"
+  local p
+  for p in "$@"; do
+    if deb_installed "$p"; then
+      continue
+    fi
+    apt_install "$p" || warn "跳过 $p（仓库中不存在或安装失败）"
+  done
+}
+
+deb_installed() {
+  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'
+}
+
+# 判断某个 deb 文件的「包名 + 版本」是否已经装过，用于跳过重复安装
+deb_file_installed() {
+  local f="$1" name ver
+  [[ -f "$f" ]] || return 1
+  name="$(dpkg-deb -f "$f" Package 2>/dev/null)" || return 1
+  ver="$(dpkg-deb -f "$f" Version 2>/dev/null)" || return 1
+  [[ -n "$name" && "$(dpkg-query -W -f='${Version}' "$name" 2>/dev/null)" == "$ver" ]]
+}
+
+# ---------- 文件与下载 ----------
+download() {
+  local url="$1" out="$2"
+  local -a progress=(--no-progress-meter)
+  mkdir -p "$(dirname "$out")"
+  if [[ "$IS_TTY" -eq 1 ]]; then
+    progress=(--progress-bar)
+  fi
+  if [[ -s "$out" && "$FORCE_DOWNLOAD" != "1" ]]; then
+    info "使用缓存 $(basename "$out")"
+    return 0
+  fi
+  info "下载 $(basename "$out")"
+  if ! curl -fL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 3600 \
+      "${progress[@]}" -o "$out.part" "$url"; then
+    rm -f "$out.part"
+    warn "下载失败：$url"
+    return 1
+  fi
+  if [[ ! -s "$out.part" ]]; then
+    rm -f "$out.part"
+    warn "下载内容为空：$url"
+    return 1
+  fi
+  mv "$out.part" "$out"
+}
+
+install_deb_file() {
+  local file="$1"
+  [[ -f "$file" ]] || die "找不到安装包：$file"
+  info "安装 $(basename "$file")"
+  local -a apt_opts=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  # 直接用 apt 装本地 deb，依赖会一并解析；失败时先补依赖再重试一次
+  if ! $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --allow-downgrades \
+      "${apt_opts[@]}" "$file"; then
+    warn "$(basename "$file") 首次安装失败，尝试补齐依赖后重试"
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -f install -y -q || true
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --allow-downgrades \
+      "${apt_opts[@]}" "$file" || { warn "$(basename "$file") 安装失败"; return 1; }
+  fi
+}
+
+# 从 GitHub Release 里按正则挑一个下载地址
+# 先查 latest（不含预发布/草稿），拿不到再退回 releases 第一页，避免项目只有 beta 时永远解析不到
+github_asset() {
+  local repo="$1" regex="$2" resp code json urls url ep
+  local -a auth=()
+  if [[ -n "$GITHUB_TOKEN" ]]; then
+    auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+  fi
+  for ep in "releases/latest" "releases?per_page=10"; do
+    # 不用 -f：403/限流也要拿到响应体才能分辨是「没有这个 release」还是「API 限流」
+    if ! resp=$(curl -sSL --retry 3 --connect-timeout 15 -w '\n%{http_code}' "${auth[@]}" \
+        "https://api.github.com/repos/$repo/$ep" 2>/dev/null); then
+      continue
+    fi
+    code="${resp##*$'\n'}"
+    json="${resp%$'\n'*}"
+    case "$code" in
+      403|429)
+        warn "GitHub API 限流（$repo HTTP $code）：config.env 里配 GITHUB_TOKEN 后重跑，或等一小时"
+        return 1
+        ;;
+      200) ;;
+      *) continue ;;
+    esac
+    urls=$(grep -o '"browser_download_url": *"[^"]*"' <<<"$json" \
+      | sed 's/.*"\(https:[^"]*\)"/\1/')
+    url=$(grep -m1 -E "$regex" <<<"$urls") || true
+    if [[ -n "$url" ]]; then
+      printf '%s\n' "$url"
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_github_deb() {
+  local repo="$1" regex="$2" name="$3" url file
+  info "解析 $name 最新版本…"
+  if ! url=$(github_asset "$repo" "$regex"); then
+    warn "没有找到 $name 的匹配安装包（$repo）"
+    return 1
+  fi
+  file="$CACHE_DIR/$(basename "$url")"
+  download "$url" "$file" || return 1
+  install_deb_file "$file"
+}
+
+# ---------- 配置文件编辑 ----------
+ensure_line() {
+  local file="$1" line="$2"
+  mkdir -p "$(dirname "$file")"
+  touch "$file"
+  grep -qxF -- "$line" "$file" 2>/dev/null || printf '%s\n' "$line" >>"$file"
+}
+
+ensure_kv() {
+  local file="$1" key="$2" value="$3" tmp
+  mkdir -p "$(dirname "$file")"
+  if [[ -f "$file" ]]; then
+    # key 有就替换整行，没有就追加（用 awk 而不是 sed，value 里有 & | / \ 也不会被吃掉）
+    tmp="$(mktemp)"
+    $SUDO awk -v k="$key" -v v="$value" '
+      index($0, k "=") == 1 || $0 ~ "^[[:space:]]+" k "=" { print k "=" v; found=1; next }
+      { print }
+      END { if (!found) print k "=" v }
+    ' "$file" >"$tmp"
+    $SUDO cp "$tmp" "$file"
+    rm -f "$tmp"
+  else
+    printf '%s=%s\n' "$key" "$value" | $SUDO tee "$file" >/dev/null
+  fi
+}
+
+# ---------- 软件源 ----------
+# APT_MIRROR=auto 时按候选列表探测，第一个能取到 Release 文件的即选用
+probe_mirror() {
+  local url="$1/debian/dists/$CODENAME/Release"
+  if have curl; then
+    curl -fsSL --connect-timeout 8 --max-time 20 -o /dev/null "$url" 2>/dev/null
+  elif have wget; then
+    # 极简安装可能只有 wget，没有 curl
+    wget -q --spider -T 10 -t 1 "$url" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+select_apt_mirror() {
+  local m
+  if [[ "$APT_MIRROR" != "auto" && -n "$APT_MIRROR" ]]; then
+    info "使用指定的软件源 $APT_MIRROR"
+    return 0
+  fi
+  for m in $APT_MIRROR_CANDIDATES; do
+    if probe_mirror "$m"; then
+      APT_MIRROR="$m"
+      ok "自动选择软件源 $m"
+      return 0
+    fi
+    warn "镜像不可用：$m"
+  done
+  die "候选镜像都不可用，请在 config.env 里指定 APT_MIRROR"
+}
+
+# 写入 Debian 软件源：Debian 13 默认已有 deb822 的 debian.sources，就原地改写
+configure_apt_sources() {
+  local codename="${1:-$CODENAME}"
+  local mirror="$APT_MIRROR"
+  local keyring="/usr/share/keyrings/debian-archive-keyring.gpg"
+  local deb822="/etc/apt/sources.list.d/debian.sources"
+  local legacy="/etc/apt/sources.list"
+
+  if [[ -f "$deb822" ]]; then
+    if grep -qF "$mirror" "$deb822"; then
+      info "软件源已指向 $mirror，跳过"
+      return 0
+    fi
+    $SUDO tee "$deb822" >/dev/null <<EOF
+Types: deb
+URIs: $mirror/debian
+Suites: $codename $codename-updates
+Components: $APT_COMPONENTS
+Signed-By: $keyring
+
+Types: deb
+URIs: $mirror/debian-security
+Suites: $codename-security
+Components: $APT_COMPONENTS
+Signed-By: $keyring
+EOF
+  else
+    $SUDO tee "$legacy" >/dev/null <<EOF
+deb $mirror/debian $codename $codename-updates $APT_COMPONENTS
+deb $mirror/debian-security $codename-security $APT_COMPONENTS
+EOF
+  fi
+  ok "软件源已切换为 $mirror"
+}
