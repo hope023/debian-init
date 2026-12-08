@@ -96,7 +96,7 @@ WSL / 无桌面环境：
 
 1. **补 curl**：系统里没有 curl 时先用现有源装 `ca-certificates curl wget`（不切镜像，先保证能下载）。
 2. **选源**：`APT_MIRROR=auto` 时依次探测候选镜像的 `dists/<codename>/Release`，第一个通的写进 `/etc/apt/sources.list.d/debian.sources`（deb822 格式，带 `main contrib non-free non-free-firmware`）。`apt update` 失败会按候选列表逐个回退。
-3. **基础包**：`git unzip zip tar xz-utils jq tree htop less vim nano bash-completion man-db locales tzdata rsync build-essential pkg-config libssl-dev`（全部 `--no-install-recommends`）。
+3. **基础包**：`git unzip zip tar xz-utils jq tree less vim nano bash-completion man-db locales tzdata rsync build-essential pkg-config libssl-dev`（全部 `--no-install-recommends`）。
 4. **Git**：写 `user.name` / `user.email` / `init.defaultBranch=main`。
 5. **Node**：下载 nvm 到 `~/.nvm`（GitHub 不通时退 gitee 镜像脚本），装 LTS、`nvm alias default lts/*`、npm 换 npmmirror。
 6. **Java**：SDKMAN 用官方 zip 解压到 `~/.sdkman`（不走安装脚本、不请求 `api.sdkman.io` 的候选列表），然后 `sdk install java <Temurin 8/17/21>` + `sdk install maven`。下载大包偶发 SSL 中断时会自动重试 3 次。**SDKMAN 或 api 不可达时只警告、不兜底**——这是有意为之，避免装出半套 JDK。`SET_DEFAULT_JAVA=1` 时把默认 JDK 拉到 8。
@@ -337,17 +337,16 @@ GNOME 认 `Hidden=true`，等于替你在「设置 - 界面 - Run Steam when my 
 
 ---
 
-## 八、装完多出来的「高级网络配置 / 优化 / htop」
+## 八、装完多出来的「高级网络配置 / 优化」
 
-这三个都是脚本装的包带来的，不是额外的插件市场：
+这两个都是脚本装的包带来的，不是额外的插件市场：
 
 | 你看到的 | 实际是 | 从哪来 |
 | --- | --- | --- |
 | 高级网络配置（Advanced Network Configuration） | `nm-connection-editor` | 随 02 的 `network-manager-gnome` 一起进来，用来编辑有线/无线/VPN 连接 |
 | 优化（Tweaks） | `gnome-tweaks` | 02 显式安装，调字体、主题、窗口按钮、扩展 |
-| htop | `htop` | 01 基础包列表里，比 `top` 好用的进程查看器 |
 
-想精简就从 02 的安装列表里去掉 `gnome-tweaks` / `network-manager-gnome`，从 01 去掉 `htop`；不影响其他步骤。
+想精简就从 02 的安装列表里去掉 `gnome-tweaks` / `network-manager-gnome`；不影响其他步骤。命令行进程查看器用 GNOME 自带的「系统监视器」（`gnome-system-monitor`），不再装 `htop`。
 
 ---
 

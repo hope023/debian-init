@@ -558,7 +558,7 @@ main() {
 
   section "安装基础命令行工具"
   apt_install ca-certificates curl wget gnupg git openssh-client unzip zip tar xz-utils \
-    jq tree htop less vim nano bash-completion man-db locales tzdata rsync \
+    jq tree less vim nano bash-completion man-db locales tzdata rsync \
     build-essential pkg-config libssl-dev
 
   section "配置 Git"
