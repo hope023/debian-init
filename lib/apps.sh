@@ -268,10 +268,11 @@ install_video() {
 }
 
 install_zed() {
-  # Zed 用 Vulkan 渲染：Hyper-V / 无独显的虚拟机里没有 GPU 驱动，
-  # 缺 mesa-vulkan-drivers（lavapipe 软件实现）会直接「启动失败」，窗口都不出
-  if ! deb_installed mesa-vulkan-drivers; then
-    info "补装 mesa-vulkan-drivers（Zed 需要的软件 Vulkan）"
+  # 真机（Intel/AMD 集显、NVIDIA 专有驱动）自带 Vulkan ICD，不需要也不该再塞软件驱动；
+  # 只有「一个 ICD 都没有」的无 GPU 虚拟机（Hyper-V 默认就这样）才补 lavapipe，
+  # 否则 Zed 用 Vulkan 起不来，表现是启动即退出、连窗口都不出。
+  if ! ls /usr/share/vulkan/icd.d/*.json >/dev/null 2>&1; then
+    info "没有任何 Vulkan 驱动（多半是虚拟机），补装 mesa-vulkan-drivers（lavapipe 软件渲染）"
     apt_install_optional mesa-vulkan-drivers
   fi
 

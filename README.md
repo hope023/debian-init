@@ -142,7 +142,7 @@ WSL / 无桌面环境：
 | `obs` | OBS Studio | Debian 仓库 |
 | `timeshift` | Timeshift + `pkexec` | Debian 仓库（图形化提权要用 pkexec） |
 | `extras` | `gnome-shell-extension-appindicator` | Debian 仓库 |
-| `zed` | Zed 编辑器 | `zed.dev` 官方 tar.gz → `~/.local/zed.app`，命令 `zed`；慢/不通时可用 `ZED_TARBALL_URL` 换镜像。依赖 Vulkan 渲染，无独显的虚拟机里会自动补 `mesa-vulkan-drivers`（lavapipe 软件实现），否则会「启动失败、不出窗口」 |
+| `zed` | Zed 编辑器 | `zed.dev` 官方 tar.gz → `~/.local/zed.app`，命令 `zed`；慢/不通时可用 `ZED_TARBALL_URL` 换镜像。依赖 Vulkan 渲染：只有 `/usr/share/vulkan/icd.d` 下一个驱动都没有时（Hyper-V 这类无 GPU 虚拟机）才补 `mesa-vulkan-drivers`，真机有 Intel/AMD/NVIDIA 的 ICD 就跳过 |
 | `opencode` | opencode CLI（v2） | GitHub `anomalyco/opencode` 的 `latest/download` 直链；直链不通自动退到 npm 镜像的 `@opencode/cli-linux-x64` |
 | `video` | GNOME 自带「视频」（Totem）+ 常用解码插件 | Debian 仓库（`gstreamer1.0-libav/plugins-*`） |
 
