@@ -91,7 +91,8 @@ install_dbx() {
     warn "没有找到 DBX 的 amd64 deb"
     return 1
   fi
-  local file="$CACHE_DIR/$(basename "$url")"
+  local file
+  file="$CACHE_DIR/$(basename "$url")"
   download "$url" "$file" || return 1
   install_deb_file "$file"
 }
@@ -139,6 +140,14 @@ install_flclash() {
     ok "FlClash 已安装"
     return 0
   fi
+  # GitHub 不通时，可用 config.env 的 FLCLASH_DEB_URL 指向本地/镜像的 deb
+  if [[ -n "${FLCLASH_DEB_URL:-}" ]]; then
+    local file
+    file="$CACHE_DIR/$(basename "${FLCLASH_DEB_URL%%\?*}")"
+    download "$FLCLASH_DEB_URL" "$file" || return 1
+    install_deb_file "$file"
+    return 0
+  fi
   # 仓库已从 chen08209/FlClash 迁移到 concord-net/FlClash
   install_github_deb concord-net/FlClash 'linux-amd64[.]deb$' FlClash
 }
@@ -167,6 +176,8 @@ install_steam() {
     if ! dpkg --print-foreign-architectures 2>/dev/null | grep -qx i386; then
       info "启用 i386 架构"
       $SUDO dpkg --add-architecture i386
+      # 新加了架构，amd64 的旧索引不再算「可用」，必须重新跑一次 update
+      APT_INDEX_READY=0
       apt_update || warn "加 i386 后索引更新失败，Steam 可能装不上"
     fi
     apt_install steam-installer steam-devices || return 1

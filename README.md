@@ -72,6 +72,7 @@ WSL / 无桌面环境：
 
 | 脚本 | 做什么 | WSL | 关键产物 |
 | --- | --- | --- | --- |
+| `00-preseed.sh` | 从 config.env 读密码，生成 Debian 自动安装应答文件 preseed.cfg（不在 run-all 序列里，装系统前用） | — | `preseed.cfg`（600） |
 | `01-base.sh` | 换 APT 源、装命令行基础包、Git 身份、nvm+Node LTS、SDKMAN+JDK 8/17/21+Maven、Rust、Python | 跑 | `~/.nvm`、`~/.sdkman`、`~/.cargo`、`~/.bashrc` |
 | `02-desktop.sh` | GNOME + GDM3（Wayland 默认，也装 Xorg 会话）、显卡/无线固件、中文字体、locale/时区、fcitx5 拼音 | 跳过 | 可登录的图形桌面 |
 | `03-apps.sh` | base 组应用：VS Code、DBX、`debs/` 里的本地包 | 跑 | 开发工具 |
@@ -79,7 +80,8 @@ WSL / 无桌面环境：
 | `04-docker.sh` | docker.io + compose v2 + 镜像加速 + 拉 RuoYi 中间件镜像 | 跑 | `/etc/docker/daemon.json`、4 个镜像 |
 | `05-imports.sh` | 把 `imports/` 里的 App 配置复制到 `~/.config/<名字>` | 跑 | 你的应用配置 |
 | `06-vault.sh` | 装 gocryptfs、建 `~/vault` 密库、安装 `hide` 命令 | 跑 | `~/.local/bin/hide` |
-| `run-all.sh` | 串 01→02→03→03-plus→04→05→06；`--no-desktop` 或 WSL 里自动跳 02/plus | — | 全流程 |
+| `07-steam.sh` | 完成 Steam 客户端 bootstrap（Debian 的 steam-installer 只是引导器，图标 "Install Steam" 就是没跑这一步） | 跑（需图形会话） | `~/.local/share/Steam/ubuntu12_32/steam` |
+| `run-all.sh` | 串 01→02→03→03-plus→04→05→06；`--no-desktop` 或 WSL 里自动跳 02/plus；用 `flock` 加锁，同一台机器只允许一个实例（两个实例抢 dpkg 锁会装出一堆假失败） | — | 全流程 |
 | `run-wsl-all.sh` | 等价于 `run-all.sh --no-desktop`：01→03→04→05→06 | — | 精简全流程 |
 | `lib/common.sh` | 用户/sudo 自动配置、日志、sudo 保活、apt 封装、下载缓存、GitHub 资源解析、源探测 | — | 公共函数 |
 | `lib/apps.sh` | 13 个 `install_*` 函数 + 分组执行 + 失败汇总 | — | 应用安装库 |
@@ -96,19 +98,23 @@ WSL / 无桌面环境：
 3. **基础包**：`git unzip zip tar xz-utils jq tree htop less vim nano bash-completion man-db locales tzdata rsync build-essential pkg-config libssl-dev`（全部 `--no-install-recommends`）。
 4. **Git**：写 `user.name` / `user.email` / `init.defaultBranch=main`。
 5. **Node**：下载 nvm 到 `~/.nvm`（GitHub 不通时退 gitee 镜像脚本），装 LTS、`nvm alias default lts/*`、npm 换 npmmirror。
-6. **Java**：SDKMAN 用官方 zip 解压到 `~/.sdkman`（不走安装脚本、不请求 `api.sdkman.io` 的候选列表），然后 `sdk install java <Temurin 8/17/21>` + `sdk install maven`。**SDKMAN 或 api 不可达时只警告、不兜底**——这是有意为之，避免装出半套 JDK。`SET_DEFAULT_JAVA=1` 时把默认 JDK 拉到 8。
+6. **Java**：SDKMAN 用官方 zip 解压到 `~/.sdkman`（不走安装脚本、不请求 `api.sdkman.io` 的候选列表），然后 `sdk install java <Temurin 8/17/21>` + `sdk install maven`。下载大包偶发 SSL 中断时会自动重试 3 次。**SDKMAN 或 api 不可达时只警告、不兜底**——这是有意为之，避免装出半套 JDK。`SET_DEFAULT_JAVA=1` 时把默认 JDK 拉到 8。
+   官方链路 `api.adoptium.net` 会 302 到 GitHub，国内常见几十 KB/s（一个 JDK 要下一小时）。这时可以设 `JDK_MIRROR`（如 `https://mirrors.tuna.tsinghua.edu.cn/Adoptium` 或 `auto`）：脚本会按 Adoptium 的目录结构挑最新 tar.gz，直接解压到 `~/.sdkman/candidates/java/<版本>-tem`，不再经过 api；`MAVEN_MIRROR` 对 Maven 同理（TUNA 的 Apache 镜像）。两个开关默认都是 off，不改变原来的下载地址。三个 JDK 和 Maven 都在本地时，连 `api.sdkman.io` 都不会请求。
 7. **Rust**：直接下 `rustup-init` 二进制（static.rust-lang.org，失败换中科大），带 `rustfmt`/`clippy`；写 `~/.cargo/config.toml` 把 crates.io 指向 rsproxy（不通则中科大）。
 8. **Python**：`python3 python3-pip python3-venv python3-dev pipx`，pip 全局 index 换阿里，`pipx ensurepath`。
 9. **shell 配置**：向 `~/.bashrc` 追加 nvm / SDKMAN / cargo 的 source 行（用 `ensure_line`，已有就不重复写）。
 
 ### 02-desktop.sh — 桌面环境
 
-1. **GNOME**：`gnome-core gnome-tweaks gnome-shell-extension-manager network-manager-gnome xdg-user-dirs gnome-color-manager gnome-remote-desktop xserver-xorg x11-xkb-utils desktop-base at-spi2-core zenity`，另装 `firmware-linux`（non-free-firmware 里的显卡/无线固件，缺了会没 WiFi / 显卡驱动）。因为脚本统一用 `--no-install-recommends`，`xserver-xorg` 与 `gnome-color-manager`、`gnome-remote-desktop` 必须显式装（`gnome-core` 的 Depends 已含 gnome-terminal、baobab、evince）。装之前用 `debconf-set-selections` 预选 gdm3，避免弹「默认显示管理器」对话框。
+1. **GNOME**：`gnome-core gnome-tweaks gnome-shell-extension-manager network-manager-gnome xdg-user-dirs gnome-color-manager gnome-remote-desktop xserver-xorg x11-xkb-utils desktop-base at-spi2-core zenity`，另装 `firmware-linux`（non-free-firmware 里的显卡/无线固件，缺了会没 WiFi / 显卡驱动）。因为脚本统一用 `--no-install-recommends`，`xserver-xorg` 与 `gnome-color-manager`、`gnome-remote-desktop` 必须显式装（`gnome-core` 的 Depends 已含 gnome-terminal、baobab、evince）。装之前用 `debconf-set-selections` 预选 gdm3，避免弹「默认显示管理器」对话框。装完把 `x-session-manager` 指向 `gnome-session` 并在 `~/.dmrc` 写 `Session=gnome`，配合 `systemctl set-default graphical.target`，确保开机默认进 GNOME。
 2. **字体**：`fonts-noto-cjk`、`-extra`、`fonts-noto-color-emoji`、`fonts-jetbrains-mono`、`fonts-liberation2`。
 3. **locale / 时区**：打开 `/etc/locale.gen` 里 `zh_CN.UTF-8`、`locale-gen`、`update-locale LANG=...`、`timedatectl set-timezone Asia/Shanghai`。
 4. **fcitx5**：`fcitx5 fcitx5-chinese-addons im-config`（拼音引擎在 addons 里），前端包（gtk3/gtk4/qt5/qt6/config-qt）单独 `apt_install_optional`——这些包名在版本间有出入，缺了只警告。`im-config -n fcitx5`，并在 `/etc/environment` 写 `GTK_IM_MODULE=fcitx`、`QT_IM_MODULE=fcitx`、`XMODIFIERS=@im=fcitx`、`SDL_IM_MODULE=fcitx`。
-5. **输入法默认项**：写 `~/.config/fcitx5/profile`（拼音为 `DefaultIM`）和 `~/.config/autostart/fcitx5.desktop`——fcitx5 包不自带 autostart，Wayland 下 im-config 的钩子也不够。
-6. **外观**：有图形会话（`DBUS_SESSION_BUS_ADDRESS` 存在）时才 `gsettings` 设字体；`GNOME_DARK_MODE=1` 才切深色。
+5. **任务栏布局（Windows 风格）**：装 Debian 自带的 `gnome-shell-extension-dash-to-panel`，启用 `dash-to-panel@jderose9.github.com`（禁用会打架的 Dash to Dock / Hide Top Bar，保留 `ubuntu-appindicators@ubuntu.com` 托盘图标）。把 GNOME 顶部栏整体搬到屏幕底部：`panel-position=BOTTOM`、`stockgs-keep-top-panel=false`、`stockgs-keep-dash=false`，左边应用图标、右边状态图标+时钟，跟 Windows 任务栏一样；`group-apps=true` 同应用合并、`show-showdesktop-hover=true` 右下角显示桌面、`intellihide=false` 固定不隐藏。用真实 session bus 写 gsettings，运行中的 GNOME Shell 立即生效。
+
+6. **输入法默认项**：写 `~/.config/fcitx5/profile`（拼音为 `DefaultIM`）和 `~/.config/autostart/fcitx5.desktop`——fcitx5 包不自带 autostart，Wayland 下 im-config 的钩子也不够。
+7. **外观**：有图形会话（`DBUS_SESSION_BUS_ADDRESS` 存在）时才 `gsettings` 设字体；`GNOME_DARK_MODE=1` 才切深色。
+8. **自动登录**：写 `/etc/gdm3/custom.conf` 让 `TARGET_USER`（默认 hope）开机直接进 GNOME 桌面，不停在 GDM 登录界面。`ENABLE_AUTOLOGIN=0` 可关掉（多用户机器用）。
 
 ### 03-apps.sh / 03-apps-plus.sh — 应用
 
@@ -152,32 +158,44 @@ WSL / 无桌面环境：
 
 见下面第七节。
 
+### 07-steam.sh — 完成 Steam 安装
+
+Debian 仓库的 `steam-installer` 只装引导器，菜单图标显示 "Install Steam"，必须完成 bootstrap 才会下载真正的客户端。直接跑 `steam` 会弹 zenity 确认框（"Steam 是专有软件…"），SSH/无图形环境下没人点就卡死。`07-steam.sh` 复刻引导脚本的逻辑：从 `/usr/games/steam` 读取官方 URL/版本/SHA256，下载 `steam_<ver>.tar.gz` 并校验，解出 bootstrap 到 `~/.local/share/Steam/`，全程无人值守、不需要图形会话；已装过则跳过。日志写 `logs/`。
+
 ---
 
 ## 五、配置：`config.env`
 
 所有变量都能被同名环境变量覆盖（`APT_MIRROR=xxx ./01-base.sh` 这种写法有效）。逐项说明见文件里的注释，这里只给重点：
 
+**密码与无人值守**：`ROOT_PASSWORD` / `TARGET_USER` / `USER_PASSWORD` 三处集中管密码。`./00-preseed.sh` 把前三者写进 `preseed.cfg`，用它定制 netinst ISO 即可无人值守装 Debian（root / 普通用户密码一次设定）；装完跑 `run-all.sh` 时，`lib/common.sh` 会用 `USER_PASSWORD` 经 `sudo -S` 自动提权，非交互 SSH 也能跑完，不必配 NOPASSWD。密码明文在 `config.env` 和 `preseed.cfg` 里，务必 `chmod 600 config.env preseed.cfg`，装完系统后改掉默认密码。
+
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `APT_MIRROR` | `auto` | 写死某个镜像（如 `https://mirrors.ustc.edu.cn`）或自动探测 |
 | `APT_MIRROR_CANDIDATES` | 阿里 中科大 官方 | 自动探测顺序，`apt update` 失败也按这个回退 |
 | `APT_COMPONENTS` | main contrib non-free non-free-firmware | `contrib` 是 Steam 所在区 |
-| `TARGET_USER` | 空 | 空 = 自动判断（`$SUDO_USER` → 第一个 uid>=1000 用户）；多个普通用户时指定 |
+| `TARGET_USER` | `hope` | 空 = 自动判断（`$SUDO_USER` → 第一个 uid>=1000 用户）；这里固定为 hope |
+| `USER_PASSWORD` | `666` | 非交互（SSH/CI）时 `sudo -S` 自动提权用；留空则退回交互式 `sudo -v`，非交互会报错 |
+| `ROOT_PASSWORD` | `555` | `00-preseed.sh` 生成 preseed.cfg 时写入；装完系统后建议改掉 |
 | `GIT_USER_NAME` / `GIT_USER_EMAIL` | hope02 / 邮箱 | 留空则不动已有 git 配置 |
 | `SYSTEM_LANG` / `SYSTEM_TIMEZONE` | zh_CN.UTF-8 / Asia/Shanghai | 02 用 |
 | `NPM_REGISTRY` / `NODE_MIRROR` / `PYPI_INDEX` / `RUSTUP_DIST_SERVER` | 国内镜像 | 换网络时优先改这几个 |
 | `NVM_VERSION` | `v0.40.3` | nvm 版本；GitHub 不通时脚本会退到 gitee 镜像脚本 |
 | `GNOME_DARK_MODE` | 0 | 1 = 深色 |
+| `ENABLE_AUTOLOGIN` | 1 | 1 = 开机自动登录 TARGET_USER 直接进桌面；多用户机器设 0 |
 | `CACHE_DIR` | 仓库下的 `cache/` | 下载缓存（deb、SDKMAN zip、rustup-init 等）；删掉就等于重下 |
 | `TMP_DIR` | 仓库下的 `tmp/` | 每次运行的临时目录；退出自动清理 |
 | `LOG_DIR` | 仓库下的 `logs/` | 日志目录 |
 | `FORCE_DOWNLOAD` | 0 | 1 = 忽略缓存重下 |
 | `GITHUB_TOKEN` | 空 | 匿名 API 只有 60 次/小时，装一圈容易撞限流 |
+| `GITHUB_PROXY` | 空 | GitHub 加速前缀，可写多个（空格分隔，快的排前面）；某个前缀低于 100KB/s 持续 20 秒自动换下一个。例 `"https://ghfast.top https://gh-proxy.com"` |
 | `SET_DEFAULT_JAVA` | 1 | 1 = SDKMAN 默认 JDK 设成 8；0 = 不动 |
+| `JDK_MIRROR` | off | JDK 下载源：off = SDKMAN 官方链路；auto = 清华 TUNA 的 Adoptium 镜像；也可填镜像根地址。官方链路会 302 到 GitHub，国内常只有几十 KB/s |
+| `MAVEN_MIRROR` | off | Maven 下载源：off = SDKMAN；auto = 清华 TUNA 的 Apache 镜像（`api.sdkman.io` 不通时很有用） |
 | `DOCKER_MIRROR` | daocloud | Docker Hub 直连不通时的加速器 |
 | `RUOYI_DIR` | `~/projects/RuoYi-Cloud` | 04 只用来打印提示；WSL 下自动找 `/mnt/d/projects/RuoYi-Cloud` |
-| `VSCODE_DEB_URL` / `WECHAT_DEB_URL` | 空 | 覆盖默认下载地址 |
+| `VSCODE_DEB_URL` / `WECHAT_DEB_URL` / `FLCLASH_DEB_URL` | 空 | 覆盖默认下载地址；GitHub 不通时给 FlClash 指个本地/镜像 deb |
 | `APPS_BASE` / `APPS_PLUS` | 见上表 | 应用分组 |
 | `STEAM_AUTOSTART` | 0 | 0 = 脚本写一份 `Hidden=true` 屏蔽 Steam 自启；1 = 不干预 |
 | `IMPORT_SOURCES` | `$SCRIPT_DIR/imports` | 配置源目录，可写多个（含 `/mnt/d/...`） |
@@ -185,7 +203,9 @@ WSL / 无桌面环境：
 | `IMPORT_SKIP` | 空 | 复制时排除的通配符（见第六节） |
 | `VAULT_ENABLE` | 1 | 0 = 不装密库 |
 | `VAULT_CIPHER` / `VAULT_MOUNT` | `~/.local/share/hide/cipher` / `~/vault` | 见第七节 |
-| `VAULT_INIT` | 1 | 交互终端里问一句要不要现在建库；`run-all --yes` 时强制为 0 |
+| `VAULT_INIT` | 1 | 交互终端里问一句要不要现在建库；`run-all --yes` 时强制为 0（除非配了 `VAULT_PASSWORD`） |
+| `VAULT_PASSWORD` | `777` | 建库密码。留空 = 交互输入（不落盘）；填了 = 无人值守建库，忽略 `VAULT_INIT` |
+| `VAULT_MASTERKEY_FILE` | `~/.config/hide/masterkey.txt` | 无人值守建库时 Masterkey 存这里（600）；留空 = 不落盘，只打日志 |
 
 ---
 
@@ -266,7 +286,9 @@ hide path        # 打印两个路径
 
 **Masterkey 不落盘、密码不落盘**，这是刻意的：所以**不做开机自动挂载**。自动挂载就得把密码或 keyfile 存在磁盘上，等于把加密的意义抹掉。要常驻就把 `hide` 挂在 tmux/screen 里；关机/重启后重新 `hide` 输密码即可。
 
-`VAULT_INIT=1` 且当前是交互终端时，06 会在建完目录后问一句「现在初始化？」，答 Y 就走 `hide init --no-mount`（不挂载、不阻塞）。初始化前会先提示「Masterkey 不要截图/录屏/保存终端输出」，打印完还会停住，等你确认抄好再继续。非交互（管道、重定向）会直接跳过；`run-all --yes` 也会强制跳过，跑完后再手动 `hide init`。
+建库有三种走法：`VAULT_PASSWORD` 留空且 `VAULT_INIT=1` 时，06 在建完目录后问一句「现在初始化？」，答 Y 就走 `hide init --no-mount`（不挂载、不阻塞），初始化前先提示「Masterkey 不要截图/录屏/保存终端输出」，打印完还会停住等你确认抄好；非交互（管道、重定向）和 `run-all --yes` 直接跳过，跑完手动 `hide init`。
+
+`VAULT_PASSWORD` 填了值（默认就是 `777`）则走无人值守：06 把密码写进一个 600 的临时文件，用 `gocryptfs -init -passfile` 建库，用完立刻删文件，密码不打印也不进日志；Masterkey 写到 `VAULT_MASTERKEY_FILE`（默认 `~/.config/hide/masterkey.txt`，600），抄进密码管理器后建议删掉。密码明文留在 `config.env` 里，只适合测试机——真要保密就把 `VAULT_PASSWORD` 留空，装完手动 `hide init`。
 
 ### Steam 自启为什么不是「只能手动关」
 
@@ -333,6 +355,8 @@ GNOME 认 `Hidden=true`，等于替你在「设置 - 界面 - Run Steam when my 
 
 ```
 debian-init/
+├── 00-preseed.sh           从 config.env 生成自动安装应答文件
+├── preseed.cfg             生成物（含密码，600；制作安装介质用）
 ├── 01-base.sh              基础环境
 ├── 02-desktop.sh           GNOME 桌面 + 中文输入法
 ├── 03-apps.sh              base 组应用入口

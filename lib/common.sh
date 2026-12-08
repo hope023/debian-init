@@ -233,24 +233,63 @@ require_user() {
   fi
 
   have sudo || die "未找到 sudo：用 root 执行 apt install -y sudo && usermod -aG sudo $USER"
-  # sudo -v 即使配了 NOPASSWD 也会要密码，非交互场景会卡死；先探 -n，再决定要不要问密码
+  # sudo 授权顺序：免密 → config.env 里的 USER_PASSWORD（sudo -S）→ 交互 sudo -v。
+  # 用配置密码可以让 SSH / CI 这类非交互场景也能无人值守跑完，不必配 NOPASSWD。
+  # sudo -v 只刷新时间戳，配合下面的保活循环，长任务期间不会再问密码。
   if sudo -n true 2>/dev/null; then
     :
+  elif [[ -n "${USER_PASSWORD:-}" ]]; then
+    if printf '%s\n' "$USER_PASSWORD" | sudo -S -v >/dev/null 2>&1; then
+      info "已用 config.env 的 USER_PASSWORD 自动授权 sudo"
+    else
+      die "USER_PASSWORD 授权 sudo 失败：确认密码正确，且 $USER 在 sudo 组"
+    fi
   elif [[ -t 0 ]]; then
     sudo -v || die "sudo 授权失败（需要输密码就在这里输）"
   else
-    die "sudo 需要密码，但当前不是交互终端。先在终端里执行 sudo -v，或者给 $USER 配 NOPASSWD 后再运行"
+    die "sudo 需要密码，但当前不是交互终端。先在终端里执行 sudo -v，或给 $USER 配 NOPASSWD，或在 config.env 里填 USER_PASSWORD"
   fi
   SUDO="sudo"
   # 长任务期间保持 sudo 票据有效（退出时由 on_exit 统一清理）
   # 必须丢弃 stdout/stderr：否则它的 sleep 子进程会一直握着 tee 的管道写端，
   # on_exit 里 wait tee 就会卡到 sleep 结束（最长 60 秒）
-  ( while true; do sudo -n true 2>/dev/null || exit; sleep 60; done ) >/dev/null 2>&1 &
+  # 用密码授权时不能只靠 sudo -n（它每次都要票据，票据一过期就退出），
+  # 用 -S 每分钟重新认证一次；免密场景才走 -n
+  (
+    while true; do
+      if [[ -n "${USER_PASSWORD:-}" ]]; then
+        printf '%s\n' "$USER_PASSWORD" | sudo -S -v >/dev/null 2>&1 || exit
+      else
+        sudo -n true 2>/dev/null || exit
+      fi
+      sleep 60
+    done
+  ) >/dev/null 2>&1 &
   SUDO_KEEPALIVE_PID=$!
   ok "sudo 已授权（$USER）"
 }
 
 # ---------- apt ----------
+# 本地是否真的有一份可用的索引（按列表文件判断，不信 apt-cache 的二进制缓存：
+# 换了源之后 pkgcache.bin 还可能留着旧镜像的内容，让 apt-cache 误报“有索引”）
+# 已经 dpkg --add-architecture i386 的机器要求 i386 的列表也在，否则 apt 会因为
+# 「steam-libs-i386 没有候选」这类问题报依赖错误，而 amd64 索引看起来完全正常
+lists_present() {
+  local arch file n=0
+  local -a arches=(amd64)
+  while read -r arch; do
+    [[ -n "$arch" ]] && arches+=("$arch")
+  done < <(dpkg --print-foreign-architectures 2>/dev/null)
+  for arch in "${arches[@]}"; do
+    n=0
+    while read -r file; do
+      [[ -n "$file" ]] && n=$((n + 1))
+    done < <(find /var/lib/apt/lists -maxdepth 1 -name "*_binary-${arch}_Packages" -size +0 2>/dev/null)
+    (( n > 0 )) || return 1
+  done
+  return 0
+}
+
 apt_update() {
   # 单独运行 02/03/04/06（没跑过 01）时，APT_MIRROR 可能还是 auto、源也还没切：
   # 这里先选源并写入，避免拿一个不可达的官方源反复重试后直接失败
@@ -263,32 +302,59 @@ apt_update() {
   info "更新 APT 索引…"
   local i out
   for i in 1 2 3; do
-    if out=$($SUDO apt-get update -q -o Acquire::Retries=2 2>&1); then
+    if out=$($SUDO apt-get update -q -o Acquire::Retries=2 -o Acquire::ForceIPv4=true 2>&1); then
       APT_INDEX_READY=1
       touch "$APT_STAMP" 2>/dev/null || true
-      ok "APT 索引已更新"
+      ok "APT 索引更新完成"
       return 0
     fi
-    warn "apt update 失败（第 $i 次），3 秒后重试"
+    warn "apt update 失败（第 $i 次）"
     # 只打印错误/警告行，避免整段输出刷屏
     printf '%s\n' "$out" | grep -E '^(E|W|错误|警告):' | head -20 | sed 's/^/  /' >&2 || true
+
+    # 索引是否真的可用，只看本地有没有当前源的 Package 列表；
+    # 不能看 apt-cache（它读的是 pkgcache.bin，可能是别的镜像留下的旧数据）
+    if lists_present; then
+      APT_INDEX_READY=1
+      touch "$APT_STAMP" 2>/dev/null || true
+      warn "apt update 返回失败，但本地索引可用，停止重试继续安装"
+      return 0
+    fi
     sleep 3
   done
-  # 常见情况是第三方源（vscode/docker/自定义 list）挂掉，apt-get update 整体返回非 0，
-  # 但 Debian 自己的索引已经刷新成功。探测 Debian 源可用就不中断。
-  if [[ -n "$CODENAME" ]] && probe_mirror "$APT_MIRROR"; then
+
+  if lists_present; then
     APT_INDEX_READY=1
     touch "$APT_STAMP" 2>/dev/null || true
-    warn "有软件源不可用（多为第三方源），Debian 索引可用，继续"
+    ok "APT 索引可用"
     return 0
   fi
-  warn "apt update 连续失败，当前镜像 $APT_MIRROR"
+
+  # 当前镜像连索引都取不到时，按候选顺序换源再试一次（DNS 抖动 / 单站限速时很常见）
+  if [[ -n "$CODENAME" ]]; then
+    local m
+    for m in $APT_MIRROR_CANDIDATES; do
+      [[ "$m" == "$APT_MIRROR" ]] && continue
+      warn "当前镜像 $APT_MIRROR 取不到索引，换 $m 重试"
+      APT_MIRROR="$m"
+      configure_apt_sources "$CODENAME"
+      if $SUDO apt-get update -q -o Acquire::Retries=2 -o Acquire::ForceIPv4=true >/dev/null 2>&1; then
+        APT_INDEX_READY=1
+        touch "$APT_STAMP" 2>/dev/null || true
+        ok "已切换到 $m 并更新索引"
+        return 0
+      fi
+      warn "$m 也取不到索引"
+    done
+  fi
+
+  warn "apt update 失败且本地索引不可用，当前镜像 $APT_MIRROR"
   return 1
 }
 
 # 单独运行 02/03 时，若索引里查不到包就先更新
 ensure_apt_index() {
-  if ! apt-cache show "$1" >/dev/null 2>&1; then
+  if ! lists_present || ! apt-cache show "$1" >/dev/null 2>&1; then
     apt_update || die "APT 索引更新失败：检查网络或 config.env 里的镜像设置"
   fi
 }
@@ -298,6 +364,17 @@ apt_install() {
   if [[ "${APT_INDEX_READY:-0}" != "1" ]]; then
     apt_update || die "APT 索引更新失败：检查网络或 config.env 里的镜像设置"
   fi
+  if $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
+      -o Dpkg::Options::=--force-confdef \
+      -o Dpkg::Options::=--force-confold \
+      --no-install-recommends "$@"; then
+    return 0
+  fi
+  # 偶发失败多半是索引只下了一半（换源 / DNS 抖动）：重建索引后再试一次
+  warn "安装失败，重建索引后重试一次：$*"
+  APT_INDEX_READY=0
+  rm -f "$APT_STAMP" 2>/dev/null || true
+  apt_update || return 1
   $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
     -o Dpkg::Options::=--force-confdef \
     -o Dpkg::Options::=--force-confold \
@@ -333,9 +410,26 @@ deb_file_installed() {
 }
 
 # ---------- 文件与下载 ----------
+# GitHub 直链的候选下载地址：GITHUB_PROXY 可以写多个前缀（空格分隔），按顺序试
+# 例：GITHUB_PROXY="https://ghfast.top https://gh-proxy.com"
+gh_candidates() {
+  local url="$1" p
+  if [[ -n "${GITHUB_PROXY:-}" ]]; then
+    case "$url" in
+      https://github.com/*|https://objects.githubusercontent.com/*)
+        for p in $GITHUB_PROXY; do
+          printf '%s/%s\n' "${p%/}" "$url"
+        done
+        return 0
+        ;;
+    esac
+  fi
+  printf '%s\n' "$url"
+}
+
 download() {
-  local url="$1" out="$2"
-  local -a progress=(--no-progress-meter)
+  local url="$1" out="$2" c ok_url="" idx=0
+  local -a progress=(--no-progress-meter) cands=() speed_guard=()
   mkdir -p "$(dirname "$out")"
   if [[ "$IS_TTY" -eq 1 ]]; then
     progress=(--progress-bar)
@@ -344,16 +438,31 @@ download() {
     info "使用缓存 $(basename "$out")"
     return 0
   fi
+  mapfile -t cands < <(gh_candidates "$url")
+  # 有多个候选时加个速度下限：低于 100KB/s 持续 20 秒就换下一个前缀
+  # （国内各代理对同一资产的快慢差别很大，靠时间硬等不划算）；只有一个地址时不设，
+  # 免得本来能下完的慢速源被掐断
+  if (( ${#cands[@]} > 1 )); then
+    speed_guard=(--speed-limit 100000 --speed-time 20)
+  fi
   info "下载 $(basename "$out")"
-  if ! curl -fL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 3600 \
-      "${progress[@]}" -o "$out.part" "$url"; then
+  for c in "${cands[@]}"; do
+    idx=$((idx + 1))
+    if curl -fL --retry 2 --retry-delay 3 --connect-timeout 15 --max-time 3600 \
+        "${speed_guard[@]}" "${progress[@]}" -o "$out.part" "$c"; then
+      ok_url="$c"
+      break
+    fi
     rm -f "$out.part"
+    warn "下载失败（第 $idx/${#cands[@]} 个地址）：$c"
+  done
+  if [[ -z "$ok_url" ]]; then
     warn "下载失败：$url"
     return 1
   fi
   if [[ ! -s "$out.part" ]]; then
     rm -f "$out.part"
-    warn "下载内容为空：$url"
+    warn "下载内容为空：$ok_url"
     return 1
   fi
   mv "$out.part" "$out"
@@ -505,19 +614,27 @@ Components: $APT_COMPONENTS
 Signed-By: $keyring
 EOF
   else
-    # 已经是「两行 deb，且都指向当前镜像」就不重写，避免每次 apt_update 都改文件
+    # 已经是「三行 deb，且都指向当前镜像」就不重写，避免每次 apt_update 都改文件
+    # 注意 trixie-updates 必须单独一行：写成 "trixie trixie-updates" 会被 apt
+    # 当成 trixie 源的组件名，导致 updates 索引被跳过（W: doesn't have the component）
     if [[ -f "$legacy" ]] \
        && grep -qF "deb $mirror/debian $codename " "$legacy" 2>/dev/null \
+       && grep -qF "deb $mirror/debian $codename-updates " "$legacy" 2>/dev/null \
        && grep -qF "deb $mirror/debian-security $codename-security" "$legacy" 2>/dev/null \
-       && [[ "$(grep -c '^deb ' "$legacy" 2>/dev/null || true)" -eq 2 ]]; then
+       && [[ "$(grep -c '^deb ' "$legacy" 2>/dev/null || true)" -eq 3 ]]; then
       info "软件源已指向 $mirror，跳过"
       return 0
     fi
     $SUDO tee "$legacy" >/dev/null <<EOF
-deb $mirror/debian $codename $codename-updates $APT_COMPONENTS
+deb $mirror/debian $codename $APT_COMPONENTS
+deb $mirror/debian $codename-updates $APT_COMPONENTS
 deb $mirror/debian-security $codename-security $APT_COMPONENTS
 EOF
   fi
+  # 换了源就必须丢掉旧源的索引：否则 apt-cache 还能读到上一个镜像的 Packages，
+  # 让 apt_update 误判“本地索引可用”，随后 apt install 全是 Unable to locate package
+  $SUDO rm -rf /var/lib/apt/lists/*
+  $SUDO rm -f /var/cache/apt/*.bin
   # 源变了，之前的时间戳作废，下一次安装前必须重新 update
   rm -f "$APT_STAMP" 2>/dev/null || true
   APT_INDEX_READY=0

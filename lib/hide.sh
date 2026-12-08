@@ -78,10 +78,17 @@ cmd_init() {
   # 交互输入两次密码；在终端上还会打印 Masterkey
   # 非终端（管道、脚本）时 gocryptfs 不打印 Masterkey，这里先提醒一句，
   # 免得建完库却不知道 Masterkey 是什么——它是密码忘记后唯一的救援钥匙
-  if [[ ! -t 0 ]]; then
-    echo "注意：当前不是终端，gocryptfs 不会打印 Masterkey；建议在终端里执行 hide init"
+  # HIDE_PASSWORD_FILE：由 06-vault.sh 在配了 VAULT_PASSWORD 时传入，
+  #   密码从 600 的临时文件读，不经过 stdin、不进日志
+  if [[ -n "${HIDE_PASSWORD_FILE:-}" ]]; then
+    [[ -r "$HIDE_PASSWORD_FILE" ]] || { echo "读不到 HIDE_PASSWORD_FILE：$HIDE_PASSWORD_FILE" >&2; exit 1; }
+    gocryptfs -init -passfile "$HIDE_PASSWORD_FILE" "$CIPHER" || exit 1
+  else
+    if [[ ! -t 0 ]]; then
+      echo "注意：当前不是终端，gocryptfs 不会打印 Masterkey；建议在终端里执行 hide init" >&2
+    fi
+    gocryptfs -init "$CIPHER" || exit 1
   fi
-  gocryptfs -init "$CIPHER" || exit 1
 
   echo
   echo "== 把上面打印的 Masterkey 抄到密码管理器 / 纸上 =="

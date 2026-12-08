@@ -62,15 +62,19 @@ install_docker() {
 }
 
 # 刚 enable/start 完，socket 可能还没就绪；等 docker info 能通再继续
+# dockerd 首次启动要建 overlay 目录、加载 iptables，慢的时候要 1~2 分钟
 wait_docker() {
-  local i
-  for i in {1..20}; do
+  local _ n="${WAIT_DOCKER_SECONDS:-90}"
+  for (( _ = 0; _ < n; _++ )); do
     if $SUDO docker info >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
   done
-  warn "Docker 守护进程 20 秒内没有就绪"
+  warn "Docker 守护进程 ${n} 秒内没有就绪"
+  if has_systemd; then
+    $SUDO systemctl status docker --no-pager -l 2>&1 | tail -8 || true
+  fi
   return 1
 }
 

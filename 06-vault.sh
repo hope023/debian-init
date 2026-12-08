@@ -13,7 +13,7 @@
 #
 #   这个脚本只做「装 + 初始化」：
 #     · 不自动挂载（密码不落盘，所以开机自动挂载在这里刻意不做）
-#     · 不保存密码、不保存 Masterkey
+#     · 默认不保存密码、不保存 Masterkey；只有显式配了 VAULT_PASSWORD 才会无人值守建库
 #
 #   装完你会得到命令 ~/.local/bin/hide：
 #     hide init    建库（设密码，打印 Masterkey，自己抄走）
@@ -35,6 +35,10 @@ VAULT_CIPHER="${VAULT_CIPHER:-$HOME/.local/share/hide/cipher}"
 VAULT_MOUNT="${VAULT_MOUNT:-$HOME/vault}"
 # 1 = 还没建库时，交互终端里顺手问一句要不要现在初始化；0 = 只装不建
 VAULT_INIT="${VAULT_INIT:-1}"
+# 建库密码：留空 = 交互输入（密码不落盘）；填了 = 无人值守建库（忽略 VAULT_INIT）
+VAULT_PASSWORD="${VAULT_PASSWORD:-}"
+# 无人值守建库时把 Masterkey 写到这里；留空 = 不落盘
+VAULT_MASTERKEY_FILE="${VAULT_MASTERKEY_FILE:-}"
 
 # 新命令装在这里（用户级，不需要 sudo）
 HIDE_BIN="$HOME/.local/bin/hide"
@@ -101,15 +105,74 @@ install_cmd() {
   ok "命令已安装：$HIDE_BIN"
 }
 
-# ---------- 可选：顺手初始化 ----------
+# ---------- 无人值守建库（VAULT_PASSWORD 已配置时） ----------
+# 密码经一个 600 的临时文件交给 gocryptfs（-passfile），用完立刻删；密码不打印、不进日志。
+# Masterkey 只有 gocryptfs 认为自己在终端上时才打印，所以这里用 script(1) 造一个 pty，
+# 把整段输出抄进临时文件再抠出 Masterkey——这串东西是密码忘掉后唯一的救援钥匙。
+init_auto() {
+  local pf="" out="" rc=0 mk=""
+  mkdir -p "$TMP_DIR"
+  pf="$TMP_DIR/vault-pass.$$"
+  out="$TMP_DIR/vault-init.$$.out"
+  ( umask 077; printf '%s' "$VAULT_PASSWORD" >"$pf" )
+  info "VAULT_PASSWORD 已配置，无人值守建库（密码不打印）"
+
+  if command -v script >/dev/null 2>&1; then
+    # -e 透传子进程退出码；pty 让 gocryptfs 肯打印 Masterkey
+    HIDE_PASSWORD_FILE="$pf" script -qec "$HIDE_BIN init --no-mount" "$out" >/dev/null 2>&1 || rc=$?
+  else
+    HIDE_PASSWORD_FILE="$pf" "$HIDE_BIN" init --no-mount >"$out" 2>&1 || rc=$?
+  fi
+  rm -f "$pf"
+  chmod 600 "$out" 2>/dev/null || true
+
+  if [[ "$rc" -ne 0 || ! -e "$VAULT_CIPHER/gocryptfs.conf" ]]; then
+    warn "建库失败（rc=$rc），输出前几行："
+    sed -n '1,15p' "$out" >&2 || true
+    rm -f "$out"
+    return 1
+  fi
+
+  # Masterkey 形如 8 段 8 位 hex：xxxxxxxx-xxxxxxxx-...；pty 里会被折行 + 带颜色，
+  # 先去掉 ANSI 转义符和所有空白，再按 8 段匹配
+  if [[ -f "$out" ]]; then
+    mk="$(sed -e 's/\x1b\[[0-9;]*m//g' "$out" 2>/dev/null \
+          | tr -d ' \t\r\n' \
+          | grep -Eo '[0-9a-fA-F]{8}(-[0-9a-fA-F]{8}){7}' | head -1 || true)"
+  fi
+
+  if [[ -n "$mk" ]]; then
+    if [[ -n "$VAULT_MASTERKEY_FILE" ]]; then
+      mkdir -p "$(dirname "$VAULT_MASTERKEY_FILE")"
+      ( umask 077; printf '%s\n' "$mk" >"$VAULT_MASTERKEY_FILE" )
+      chmod 600 "$VAULT_MASTERKEY_FILE"
+      warn "Masterkey 已写入 $VAULT_MASTERKEY_FILE（600）：抄进密码管理器后建议删掉这个文件"
+    else
+      warn "Masterkey 没有落盘，只出现在本次输出/日志里：$mk"
+      warn "务必抄走；日志是 $LOG_FILE，抄完记得清掉"
+    fi
+  else
+    warn "没从输出里抠到 Masterkey，这次没拿到；"
+    warn "忘记密码时它才是唯一的救援钥匙——在意的话用 hide passwd 换一次密码（终端里会重新打印）"
+  fi
+  rm -f "$out"
+  ok "密库已创建：$VAULT_CIPHER（挂载用 hide，密码见 config.env 的 VAULT_PASSWORD）"
+}
+
+# ---------- 可选：交互式顺手初始化 ----------
 # 只建库不挂载（gocryptfs -init 会要求输两次密码并打印 Masterkey）
 maybe_init() {
   if [[ -e "$VAULT_CIPHER/gocryptfs.conf" ]]; then
     ok "密库已存在，未改动：$VAULT_CIPHER"
     return 0
   fi
+  # 配了密码就无人值守建库，不管 VAULT_INIT 是几
+  if [[ -n "$VAULT_PASSWORD" ]]; then
+    init_auto
+    return $?
+  fi
   if [[ "$VAULT_INIT" != "1" ]]; then
-    info "VAULT_INIT=$VAULT_INIT，跳过初始化；之后手动执行 hide init"
+    info "VAULT_INIT=$VAULT_INIT 且没配 VAULT_PASSWORD，跳过初始化；之后手动执行 hide init"
     return 0
   fi
   # 密码必须从终端敲；输出不是终端时也不初始化，避免 Masterkey 被重定向进日志

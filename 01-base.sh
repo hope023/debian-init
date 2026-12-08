@@ -99,10 +99,17 @@ install_nvm_node() {
   # shellcheck disable=SC1091
   source "$NVM_DIR/nvm.sh"
   export NVM_NODEJS_ORG_MIRROR="$NODE_MIRROR"
-  info "安装 Node.js LTS（nodejs.org 走镜像 $NODE_MIRROR）"
-  nvm install --lts
-  nvm alias default 'lts/*'
-  nvm use default
+  # 已经装过 LTS 且默认别名指向 lts/* 时不再联网重下：nvm install --lts 每次都会
+  # 请求 nodejs.org 的索引，重跑一遍纯属白等
+  if have node && nvm alias default 2>/dev/null | grep -q 'lts'; then
+    nvm use default >/dev/null 2>&1 || true
+    info "Node 已是 LTS（$(node -v)），跳过下载"
+  else
+    info "安装 Node.js LTS（nodejs.org 走镜像 $NODE_MIRROR）"
+    nvm install --lts
+    nvm alias default 'lts/*'
+    nvm use default >/dev/null 2>&1 || true
+  fi
   npm config set registry "$NPM_REGISTRY"
   set -u
   ok "Node $(node -v) / npm $(npm -v)"
@@ -157,9 +164,168 @@ sdkman_online() {
     "https://api.sdkman.io/2/candidates/java/${SDKMAN_PLATFORM:-linuxx64}/versions/list?installed="
 }
 
+# 本地已装的 Temurin 版本（不联网，直接看 ~/.sdkman/candidates/java）
+installed_sdk_java() {
+  local major="$1" dir id
+  local -a ids=()
+  for dir in "$HOME/.sdkman/candidates/java/"*-tem; do
+    [[ -d "$dir" ]] || continue
+    id="${dir##*/}"
+    [[ "$id" =~ ^${major}([.+][0-9]+)+-tem$ ]] && ids+=("$id")
+  done
+  (( ${#ids[@]} > 0 )) || return 1
+  printf '%s\n' "${ids[@]}" | sort -V | tail -1
+}
+
+# ---------- JDK 镜像直装（可选，JDK_MIRROR 关闭时不启用） ----------
+# 目录结构与 Adoptium 官方一致：<base>/<major>/jdk/x64/linux/OpenJDK*U-jdk_x64_linux_hotspot_*.tar.gz
+jdk_mirror_base() {
+  local base="${JDK_MIRROR:-off}"
+  case "$base" in
+    off|0|no|'') return 1 ;;
+    auto)       base="https://mirrors.tuna.tsinghua.edu.cn/Adoptium" ;;
+  esac
+  printf '%s' "${base%/}"
+}
+
+# 镜像目录里该大版本最新的 tar.gz 文件名
+jdk_mirror_asset() {
+  local base major="$1" listing
+  base="$(jdk_mirror_base)" || return 1
+  listing="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+    "$base/$major/jdk/x64/linux/" 2>/dev/null)" || return 1
+  printf '%s\n' "$listing" \
+    | grep -o "OpenJDK${major}U-jdk_x64_linux_hotspot_[0-9A-Za-z._-]*\.tar\.gz" \
+    | sort -uV | tail -1
+}
+
+# 由文件名推导 SDKMAN 的候选目录名：8u514b01 -> 8.0.514+1-tem，17.0.21.1_2 -> 17.0.21.1+2-tem
+sdk_java_id_from_asset() {
+  local major="$1" rest="$2" ver build
+  rest="${rest##*hotspot_}"
+  rest="${rest%.tar.gz}"
+  if [[ "$major" == "8" ]]; then
+    [[ "$rest" =~ ^8u([0-9]+)b([0-9]+)$ ]] || return 1
+    printf '8.0.%s+%s-tem' "${BASH_REMATCH[1]}" "$((10#${BASH_REMATCH[2]}))"
+  else
+    ver="${rest%_*}"
+    build="${rest##*_}"
+    [[ "$ver" != "$rest" && "$build" =~ ^[0-9]+$ ]] || return 1
+    printf '%s+%s-tem' "$ver" "$((10#$build))"
+  fi
+}
+
+# 从镜像下载并解压到 ~/.sdkman/candidates/java/<id>，绕开 api.adoptium.net -> GitHub 的慢链路
+install_sdk_java_mirror() {
+  local major="$1" base asset id dest archive
+  base="$(jdk_mirror_base)" || return 1
+  asset="$(jdk_mirror_asset "$major")" || {
+    warn "JDK $major：镜像里没找到 tar.gz（$base/$major/jdk/x64/linux/）"
+    return 1
+  }
+  id="$(sdk_java_id_from_asset "$major" "$asset")" || {
+    warn "JDK $major：无法从 $asset 推导版本号"
+    return 1
+  }
+  dest="$HOME/.sdkman/candidates/java/$id"
+  if [[ -x "$dest/bin/java" ]]; then
+    info "JDK $major 已安装（$id），跳过"
+    declare -g "SDK_JAVA_${major}=${id}"
+    return 0
+  fi
+
+  archive="$CACHE_DIR/jdk-$major-$asset"
+  mkdir -p "$CACHE_DIR"
+  if [[ "${FORCE_DOWNLOAD:-0}" == "1" || ! -s "$archive" ]]; then
+    info "从镜像下载 JDK $major：$asset"
+    if ! curl -fL --retry 3 --connect-timeout 15 -o "$archive.part" \
+        "$base/$major/jdk/x64/linux/$asset"; then
+      rm -f "$archive.part"
+      warn "JDK $major 下载失败：$base/$major/jdk/x64/linux/$asset"
+      return 1
+    fi
+    mv -f "$archive.part" "$archive"
+  else
+    info "使用缓存的 JDK $major 安装包：$archive"
+  fi
+
+  mkdir -p "$dest"
+  if ! tar -xzf "$archive" -C "$dest" --strip-components=1; then
+    rm -rf "$dest"
+    warn "JDK $major 解压失败：$archive"
+    return 1
+  fi
+  chmod +x "$dest"/bin/* 2>/dev/null || true
+  if ! "$dest/bin/java" -version >/dev/null 2>&1; then
+    rm -rf "$dest"
+    warn "JDK $major 解压后无法运行，已清理"
+    return 1
+  fi
+  declare -g "SDK_JAVA_${major}=${id}"
+  ok "JDK $major 已安装（$id）"
+}
+
+# Maven 镜像直装（可选，MAVEN_MIRROR 关闭时不启用），目录结构同 Apache 官方
+maven_mirror_base() {
+  local base="${MAVEN_MIRROR:-off}"
+  case "$base" in
+    off|0|no|'') return 1 ;;
+    auto)       base="https://mirrors.tuna.tsinghua.edu.cn/apache/maven/maven-3" ;;
+  esac
+  printf '%s' "${base%/}"
+}
+
+install_maven_mirror() {
+  local base ver url archive dest attempt listing
+  base="$(maven_mirror_base)" || return 1
+  ver=""
+  # 镜像目录偶尔会抽风返回空页，重试几次再下结论
+  for attempt in 1 2 3; do
+    listing="$(curl -fsSL --connect-timeout 10 --max-time 20 "$base/" 2>/dev/null)" || listing=""
+    ver="$(printf '%s\n' "$listing" \
+      | grep -o '[0-9][0-9.]*/"' | tr -d '/"' | sort -V | tail -1)"
+    [[ -n "$ver" ]] && break
+    sleep 3
+  done
+  if [[ -z "$ver" ]]; then
+    warn "Maven：镜像目录里没找到可用版本（$base/）"
+    return 1
+  fi
+  url="$base/$ver/binaries/apache-maven-$ver-bin.tar.gz"
+  archive="$CACHE_DIR/apache-maven-$ver-bin.tar.gz"
+  dest="$HOME/.sdkman/candidates/maven/$ver"
+  mkdir -p "$CACHE_DIR"
+  if [[ "${FORCE_DOWNLOAD:-0}" == "1" || ! -s "$archive" ]]; then
+    info "从镜像下载 Maven $ver"
+    if ! curl -fL --retry 3 --connect-timeout 15 -o "$archive.part" "$url"; then
+      rm -f "$archive.part"
+      warn "Maven 下载失败：$url"
+      return 1
+    fi
+    mv -f "$archive.part" "$archive"
+  else
+    info "使用缓存的 Maven 安装包：$archive"
+  fi
+  mkdir -p "$dest"
+  if ! tar -xzf "$archive" -C "$dest" --strip-components=1; then
+    rm -rf "$dest"
+    warn "Maven 解压失败：$archive"
+    return 1
+  fi
+  chmod +x "$dest"/bin/* 2>/dev/null || true
+  ln -sfn "$dest" "$HOME/.sdkman/candidates/maven/current"
+  ok "Maven $ver 已安装"
+}
+
 # 通过 SDKMAN 安装某个大版本的 Temurin，结果写入全局 SDK_JAVA_<major>
 install_sdk_java() {
   local major="$1" out id
+  # 装过就不必再拉一遍 SDKMAN 的在线版本列表（一次请求 + 可能几秒超时）
+  if id="$(installed_sdk_java "$major")"; then
+    info "JDK $major 已安装（$id），跳过"
+    declare -g "SDK_JAVA_${major}=${id}"
+    return 0
+  fi
   out="$(sdk list java 2>/dev/null || true)"
   # 取表格最后一列（Identifier）。新版标识符带 +build 后缀（21.0.13.1+2-tem），
   # 不能用旧的 21.x.y-tem 形式匹配；表格里同一 vendor 由新到旧，取第一个即可
@@ -170,14 +336,18 @@ install_sdk_java() {
     warn "SDKMAN 中没有找到 JDK $major 的 Temurin 版本"
     return 1
   fi
-  if [[ -d "$HOME/.sdkman/candidates/java/$id" ]]; then
-    info "JDK $major 已安装（$id），跳过"
-    declare -g "SDK_JAVA_${major}=${id}"
-    return 0
-  fi
-  info "通过 SDKMAN 安装 JDK $major（$id）"
-  sdk install java "$id" </dev/null || return 1
-  declare -g "SDK_JAVA_${major}=${id}"
+  # 下载大包时偶发 SSL unexpected EOF / 连接重置，重试几次再放弃
+  local attempt
+  for attempt in 1 2 3; do
+    info "通过 SDKMAN 安装 JDK $major（$id，第 $attempt 次）"
+    if sdk install java "$id" </dev/null; then
+      declare -g "SDK_JAVA_${major}=${id}"
+      return 0
+    fi
+    warn "JDK $major 安装失败（第 $attempt 次）"
+    sleep 3
+  done
+  return 1
 }
 
 install_java_toolchain() {
@@ -203,19 +373,59 @@ install_java_toolchain() {
   export sdkman_auto_answer=true
   export sdkman_selfupdate_feature=false
 
-  if ! sdkman_online; then
-    warn "api.sdkman.io 不可达，SDKMAN 无法安装 JDK / Maven：按配置不做任何兜底"
-    warn "挂上代理后重新运行 01-base.sh 即可"
-    set -u
-    return 1
-  fi
+  # 三个 JDK 和 Maven 都已在本地时，连 api.sdkman.io 都不用碰（重跑更快，也不受网络影响）
+  local major id missing=0 rc=0
+  for major in 8 17 21; do
+    installed_sdk_java "$major" >/dev/null 2>&1 || missing=1
+  done
+  if [[ "$missing" -eq 0 && -d "$HOME/.sdkman/candidates/maven/current" ]]; then
+    info "JDK 8/17/21 与 Maven 已安装，跳过在线检查"
+    for major in 8 17 21; do
+      declare -g "SDK_JAVA_${major}=$(installed_sdk_java "$major")"
+    done
+  else
+    local mirror
+    if mirror="$(jdk_mirror_base)"; then
+      info "JDK 下载走镜像：$mirror"
+    else
+      mirror=""
+      if ! sdkman_online; then
+        warn "api.sdkman.io 不可达，SDKMAN 无法安装 JDK / Maven：按配置不做任何兜底"
+        warn "挂上代理、或设 JDK_MIRROR 指到 Adoptium 镜像后重新运行 01-base.sh 即可"
+        set -u
+        return 1
+      fi
+      info "SDKMAN 在线可用，安装 JDK 8 / 17 / 21 与 Maven"
+    fi
 
-  info "SDKMAN 在线可用，安装 JDK 8 / 17 / 21 与 Maven"
-  local rc=0
-  install_sdk_java 8  || { warn "JDK 8 安装失败"; rc=1; }
-  install_sdk_java 17 || { warn "JDK 17 安装失败"; rc=1; }
-  install_sdk_java 21 || { warn "JDK 21 安装失败"; rc=1; }
-  sdk install maven </dev/null || { warn "Maven 安装失败，可稍后执行 sdk install maven"; rc=1; }
+    for major in 8 17 21; do
+      if id="$(installed_sdk_java "$major")"; then
+        info "JDK $major 已安装（$id），跳过"
+        declare -g "SDK_JAVA_${major}=${id}"
+        continue
+      fi
+      if [[ -n "$mirror" ]] && install_sdk_java_mirror "$major"; then
+        continue
+      fi
+      if [[ -z "$mirror" ]] || sdkman_online; then
+        install_sdk_java "$major" || { warn "JDK $major 安装失败"; rc=1; }
+      else
+        warn "JDK $major 未装上：镜像失败且 api.sdkman.io 不可达"
+        rc=1
+      fi
+    done
+
+    if [[ -d "$HOME/.sdkman/candidates/maven/current" ]]; then
+      info "Maven 已安装，跳过"
+    elif maven_mirror_base >/dev/null 2>&1 && install_maven_mirror; then
+      :
+    elif sdkman_online; then
+      sdk install maven </dev/null || { warn "Maven 安装失败，可稍后执行 sdk install maven"; rc=1; }
+    else
+      warn "Maven 未安装：api.sdkman.io 不可达，且未配置 MAVEN_MIRROR"
+      rc=1
+    fi
+  fi
 
   if [[ -n "${SDK_JAVA_8:-}" ]]; then
     if [[ "${SET_DEFAULT_JAVA:-1}" == "1" ]]; then
@@ -359,7 +569,7 @@ main() {
 
   section "安装 Java 工具链（SDKMAN / JDK 8·17·21 / Maven）"
   if ! install_java_toolchain; then
-    warn "Java 工具链未安装（SDKMAN 装不上或 api 不可达），继续后面的步骤"
+    warn "Java 工具链有组件没装上（详见上面的告警），继续后面的步骤"
     rc=1
   fi
 

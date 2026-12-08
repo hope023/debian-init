@@ -10,6 +10,15 @@
 set -Eeuo pipefail
 cd "$(dirname "$0")"
 
+# 同一台机器上只允许一个 run-all 在跑：两个实例会抢 dpkg 前端锁，
+# 表现是「apt 安装失败」但日志里全是莫名其妙的 lock 报错
+LOCK_FILE="${TMPDIR:-/tmp}/debian-init-run-all.lock"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "已有 run-all.sh 正在运行（锁：$LOCK_FILE），本次退出" >&2
+  exit 3
+fi
+
 AUTO=0
 NO_DESKTOP=0
 for arg in "$@"; do
@@ -60,8 +69,9 @@ for script in "${SCRIPTS[@]}"; do
   echo "========== $script =========="
   rc=0
   if [[ "$script" == "06-vault.sh" && "$AUTO" -eq 1 ]]; then
-    # 全自动模式没有人守着抄 Masterkey，不能顺手建库；只装 hide，建库留给用户手动做
-    echo "（全自动模式：06 只装 hide，不初始化密库；需要时手动执行 hide init）"
+    # 没配 VAULT_PASSWORD 时，全自动模式没人守着抄 Masterkey，不能顺手建库；
+    # 配了密码则由 06 自己判断（VAULT_PASSWORD 优先，不受 VAULT_INIT 影响）
+    echo "（全自动模式：06 只有配了 VAULT_PASSWORD 才会建库，否则只装 hide）"
     VAULT_INIT=0 bash "$script" || rc=$?
   else
     bash "$script" || rc=$?
