@@ -268,6 +268,13 @@ install_video() {
 }
 
 install_zed() {
+  # Zed 用 Vulkan 渲染：Hyper-V / 无独显的虚拟机里没有 GPU 驱动，
+  # 缺 mesa-vulkan-drivers（lavapipe 软件实现）会直接「启动失败」，窗口都不出
+  if ! deb_installed mesa-vulkan-drivers; then
+    info "补装 mesa-vulkan-drivers（Zed 需要的软件 Vulkan）"
+    apt_install_optional mesa-vulkan-drivers
+  fi
+
   if [[ -x "$HOME/.local/bin/zed" ]] || have zed; then
     ok "Zed 已安装"
     return 0
