@@ -9,10 +9,11 @@
 # ---------- 应用清单 ----------
 # 允许的名字：firefox vscode wechat obsidian flclash dbx hoppscotch
 #            helium steam handy obs timeshift extras local_debs
+#            zed opencode video（video=GNOME 自带「视频」Totem）
 apps_in_group() {
   case "$1" in
     base) printf '%s\n' "${APPS_BASE:-vscode dbx local_debs}" ;;
-    plus) printf '%s\n' "${APPS_PLUS:-firefox wechat obsidian flclash hoppscotch helium steam handy obs timeshift extras}" ;;
+    plus) printf '%s\n' "${APPS_PLUS:-firefox wechat obsidian flclash hoppscotch helium steam handy obs timeshift extras zed opencode video}" ;;
     *)    return 1 ;;
   esac
 }
@@ -32,7 +33,21 @@ install_firefox() {
   ok "Firefox ESR 安装完成"
 }
 
+install_code_vault() {
+  local src="$SCRIPT_DIR/wrappers/code-vault.sh" dst="$HOME/.local/bin/code-vault"
+  if [[ ! -f "$src" ]]; then
+    warn "缺 $src，跳过 code-vault 封装"
+    return 0
+  fi
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 "$src" "$dst"
+  info "已装 $dst：VS Code 数据/扩展全在密库（先 hide 挂载再跑）"
+}
+
 install_vscode() {
+  # 不管 VS Code 是否已装，都把「密库启动器」补上
+  install_code_vault
+
   if have code; then
     ok "VS Code 已安装"
     return 0
@@ -238,6 +253,154 @@ install_timeshift() {
 install_extras() {
   apt_install_optional gnome-shell-extension-appindicator
   ok "附加工具完成（AppIndicator 扩展供微信/FlClash 托盘图标）"
+}
+
+# ---------- 视频 / zed / opencode ----------
+install_video() {
+  # GNOME 自带的「视频」= Totem；缺解码器时 MKV/HEVC 放不出来，顺便补常用 GStreamer 插件
+  if ! have totem; then
+    ensure_apt_index totem || { warn "APT 索引不可用，视频跳过"; return 1; }
+    apt_install totem || return 1
+  fi
+  apt_install_optional gstreamer1.0-libav gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
+  ok "视频（Totem）可用，常用解码插件已补"
+}
+
+install_zed() {
+  if [[ -x "$HOME/.local/bin/zed" ]] || have zed; then
+    ok "Zed 已安装"
+    return 0
+  fi
+
+  local arch file url
+  case "$ARCH" in
+    amd64|x86_64) arch="x86_64" ;;
+    arm64|aarch64) arch="aarch64" ;;
+    *) warn "Zed 没有 $ARCH 的官方包，跳过"; return 1 ;;
+  esac
+
+  url="${ZED_TARBALL_URL:-https://zed.dev/api/releases/stable/latest/zed-linux-$arch.tar.gz}"
+  file="$CACHE_DIR/zed-linux-$arch.tar.gz"
+  download "$url" "$file" || { warn "Zed 下载失败（$url）"; return 1; }
+
+  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+  rm -rf "$HOME/.local/zed.app"
+  if ! tar -xzf "$file" -C "$HOME/.local"; then
+    warn "Zed 解包失败"
+    return 1
+  fi
+
+  ln -sf "$HOME/.local/zed.app/bin/zed" "$HOME/.local/bin/zed"
+
+  local src dst icon
+  src="$(ls -1 "$HOME/.local/zed.app/share/applications/"*.desktop 2>/dev/null | head -1 || true)"
+  icon="$(ls -1 "$HOME/.local/zed.app/share/icons/hicolor/512x512/apps/"*.png 2>/dev/null | head -1 || true)"
+  if [[ -n "$src" ]]; then
+    dst="$HOME/.local/share/applications/$(basename "$src")"
+    cp "$src" "$dst"
+    sed -i "s|Icon=zed|Icon=${icon:-zed}|g" "$dst"
+    sed -i "s|Exec=zed|Exec=$HOME/.local/zed.app/libexec/zed-editor|g" "$dst"
+  fi
+  ensure_line "$HOME/.bashrc" 'export PATH="$HOME/.local/bin:$PATH"'
+
+  if ! "$HOME/.local/bin/zed" --version >/dev/null 2>&1; then
+    warn "Zed 装好了但自检失败（多半缺运行库，图形界面下再试；日志 $LOG_FILE）"
+  fi
+  ok "Zed 安装完成（~/.local/zed.app，命令 zed）"
+}
+
+# SSH 非登录 shell 里没有 nvm 的 PATH，显式找一下 npm
+find_npm_cmd() {
+  local p
+  p="$(command -v npm 2>/dev/null || true)"
+  if [[ -z "$p" ]]; then
+    p="$(ls -d "$HOME"/.nvm/versions/node/*/bin/npm 2>/dev/null | tail -1 || true)"
+  fi
+  [[ -n "$p" && -x "$p" ]] || return 1
+  printf '%s\n' "$p"
+}
+
+install_opencode_wrapper() {
+  local src="$SCRIPT_DIR/wrappers/opencode-vault.sh" dst="$HOME/.local/bin/opencode-vault"
+  if [[ ! -f "$src" ]]; then
+    warn "缺 $src，跳过 opencode-vault 封装"
+    return 0
+  fi
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 "$src" "$dst"
+  info "已装 $dst：opencode 配置/会话/缓存全在密库（先 hide 挂载再跑）"
+}
+
+install_opencode() {
+  install_opencode_wrapper
+
+  if [[ -x "$HOME/.opencode/bin/opencode" ]] || have opencode; then
+    ok "opencode 已安装"
+    return 0
+  fi
+
+  local url file tmp arch
+  case "$ARCH" in
+    amd64|x86_64) arch="x64" ;;
+    arm64|aarch64) arch="arm64" ;;
+    *) warn "opencode 没有 $ARCH 的官方包，跳过"; return 1 ;;
+  esac
+
+  # 直接走 latest/download 的重定向地址，不需要 GitHub API（国内 API 常被限流/超时）
+  # 仓库已从 sst/opencode 迁到 anomalyco/opencode，v2 发的是 tar.gz
+  url="${OPENCODE_TARBALL_URL:-https://github.com/anomalyco/opencode/releases/latest/download/opencode-linux-$arch.tar.gz}"
+  file="$CACHE_DIR/opencode-linux-$arch.tar.gz"
+  tmp=""
+  bin=""
+  info "下载 opencode（linux-$arch）…"
+  if download "$url" "$file"; then
+    tmp="$(mktemp -d)"
+    if tar -xzf "$file" -C "$tmp"; then
+      bin="$(find "$tmp" -maxdepth 2 -type f -name 'opencode*' -print -quit || true)"
+    fi
+  else
+    warn "GitHub 直链下载失败（$url），改用 npm 镜像上的平台包"
+  fi
+
+  # GitHub Release 完全不通时，用 npm 包 @opencode/cli-linux-<arch>（npmmirror 上一般很快）
+  local npm_cmd pkg dir node_dir
+  if [[ -z "$bin" ]]; then
+    rm -rf "$tmp"
+    npm_cmd="$(find_npm_cmd)"
+    pkg="@opencode/cli-linux-$arch"
+    if [[ -n "$npm_cmd" ]]; then
+      dir="$TMP_DIR/opencode-npm-$arch"
+      rm -rf "$dir"; mkdir -p "$dir"
+      info "npm pack $pkg（源 $NPM_REGISTRY）"
+      # npm 是个 node 脚本，必须把同目录的 node 塞进 PATH（SSH 非登录 shell 里没有 nvm）
+      node_dir="$(dirname "$npm_cmd")"
+      if ( cd "$dir" && PATH="$node_dir:$PATH" "$npm_cmd" pack "$pkg" --registry "$NPM_REGISTRY" --silent >/dev/null 2>&1 ); then
+        file="$(ls -1 "$dir"/*.tgz 2>/dev/null | head -1)"
+        if [[ -n "$file" ]]; then
+          cp -f "$file" "$CACHE_DIR/opencode-cli-linux-$arch.tgz"
+          tmp="$(mktemp -d)"
+          if tar -xzf "$file" -C "$tmp"; then
+            bin="$(find "$tmp" -path '*/bin/*' -type f -name 'opencode' -print -quit || true)"
+          fi
+        fi
+      fi
+    else
+      warn "找不到 npm，无法走镜像兜底"
+    fi
+  fi
+
+  if [[ -z "$bin" ]]; then
+    rm -rf "$tmp"
+    warn "opencode 没装上：GitHub 直链和 npm 镜像都失败；可把 OPENCODE_TARBALL_URL 指向镜像/本地包"
+    return 1
+  fi
+  mkdir -p "$HOME/.opencode/bin"
+  install -m 755 "$bin" "$HOME/.opencode/bin/opencode"
+  rm -rf "$tmp"
+
+  ensure_line "$HOME/.bashrc" 'export PATH="$HOME/.opencode/bin:$PATH"'
+  ok "opencode 安装完成（~/.opencode/bin/opencode，密库启动用 opencode-vault）"
 }
 
 # ---------- 分组执行 ----------

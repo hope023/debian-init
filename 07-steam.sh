@@ -85,6 +85,14 @@ main() {
     ok "已把菜单图标名从 'Install Steam' 改为 'Steam'"
   fi
 
+  # GNOME「软件」把 desktop 文件名和显示名缓存在 ~/.cache/gnome-software，
+  # 只改 desktop 文件的话它还会一直显示 “Install Steam”，这里顺手清掉并重启软件服务
+  if grep -qs 'Install Steam' "$HOME"/.cache/gnome-software/*.xmlb; then
+    rm -rf "$HOME/.cache/gnome-software/appstream" "$HOME"/.cache/gnome-software/*.xmlb 2>/dev/null || true
+    pkill -f 'gnome-software' 2>/dev/null || true
+    ok "已清掉 GNOME 软件的 appstream 缓存（软件里不会再显示 'Install Steam'）"
+  fi
+
   ok "Steam 客户端已安装：$STEAM_BIN"
   # 注意：不要在这里调用 "$STEAM_BIN -version"——它会触发 Steam 启动/自检，
   # 在无图形会话下可能挂住，让脚本无法结束。

@@ -81,7 +81,8 @@ WSL / 无桌面环境：
 | `05-imports.sh` | 把 `imports/` 里的 App 配置复制到 `~/.config/<名字>` | 跑 | 你的应用配置 |
 | `06-vault.sh` | 装 gocryptfs、建 `~/vault` 密库、安装 `hide` 命令 | 跑 | `~/.local/bin/hide` |
 | `07-steam.sh` | 完成 Steam 客户端 bootstrap（Debian 的 steam-installer 只是引导器，图标 "Install Steam" 就是没跑这一步） | 跑（需图形会话） | `~/.local/share/Steam/ubuntu12_32/steam` |
-| `run-all.sh` | 串 01→02→03→03-plus→04→05→06；`--no-desktop` 或 WSL 里自动跳 02/plus；用 `flock` 加锁，同一台机器只允许一个实例（两个实例抢 dpkg 锁会装出一堆假失败） | — | 全流程 |
+| `08-gnome-layout.sh` | 套用/导出 GNOME 应用网格布局与 dock 收藏（`favorite-apps` + `app-picker-layout`）；`--export` 把当前布局写进 `desktop/gnome-layout.env` | 跑（需图形会话） | `desktop/gnome-layout.env` |
+| `run-all.sh` | 串 01→02→03→03-plus→04→05→06→07；`--no-desktop` 或 WSL 里自动跳 02/plus/07；用 `flock` 加锁，同一台机器只允许一个实例（两个实例抢 dpkg 锁会装出一堆假失败） | — | 全流程 |
 | `run-wsl-all.sh` | 等价于 `run-all.sh --no-desktop`：01→03→04→05→06 | — | 精简全流程 |
 | `lib/common.sh` | 用户/sudo 自动配置、日志、sudo 保活、apt 封装、下载缓存、GitHub 资源解析、源探测 | — | 公共函数 |
 | `lib/apps.sh` | 13 个 `install_*` 函数 + 分组执行 + 失败汇总 | — | 应用安装库 |
@@ -121,7 +122,7 @@ WSL / 无桌面环境：
 两个脚本都是薄入口，逻辑全在 `lib/apps.sh`，分组清单在 `config.env`：
 
 - `APPS_BASE` 默认 `vscode dbx local_debs` —— 桌面和 WSL 都装。
-- `APPS_PLUS` 默认 `firefox wechat obsidian flclash hoppscotch helium steam handy obs timeshift extras` —— 要图形界面或与宿主机重复，只在真机装。
+- `APPS_PLUS` 默认 `firefox wechat obsidian flclash hoppscotch helium steam handy obs timeshift extras zed opencode video` —— 要图形界面或与宿主机重复，只在真机装。
 
 名字就是 `install_<名字>` 函数名，写错只会警告跳过。想换边（比如把 `helium` 弄进 WSL），改这两行字就行。
 
@@ -141,6 +142,11 @@ WSL / 无桌面环境：
 | `obs` | OBS Studio | Debian 仓库 |
 | `timeshift` | Timeshift + `pkexec` | Debian 仓库（图形化提权要用 pkexec） |
 | `extras` | `gnome-shell-extension-appindicator` | Debian 仓库 |
+| `zed` | Zed 编辑器 | `zed.dev` 官方 tar.gz → `~/.local/zed.app`，命令 `zed`；慢/不通时可用 `ZED_TARBALL_URL` 换镜像 |
+| `opencode` | opencode CLI（v2） | GitHub `anomalyco/opencode` 的 `latest/download` 直链；直链不通自动退到 npm 镜像的 `@opencode/cli-linux-x64` |
+| `video` | GNOME 自带「视频」（Totem）+ 常用解码插件 | Debian 仓库（`gstreamer1.0-libav/plugins-*`） |
+
+另外 `vscode` 和 `opencode` 各带一个密库启动器：`~/.local/bin/code-vault`、`~/.local/bin/opencode-vault`。它们会先确认 `~/vault` 已用 `hide` 挂载，再把数据/配置目录指进密库（VS Code 用 `--user-data-dir`/`--extensions-dir`，opencode 用 `XDG_CONFIG_HOME` 等），没挂载就直接报错退出，不会在家目录留下明文。
 
 ### 04-docker.sh — Docker 与 RuoYi 中间件
 
@@ -160,7 +166,16 @@ WSL / 无桌面环境：
 
 ### 07-steam.sh — 完成 Steam 安装
 
-Debian 仓库的 `steam-installer` 只装引导器，菜单图标显示 "Install Steam"，必须完成 bootstrap 才会下载真正的客户端。直接跑 `steam` 会弹 zenity 确认框（"Steam 是专有软件…"），SSH/无图形环境下没人点就卡死。`07-steam.sh` 复刻引导脚本的逻辑：从 `/usr/games/steam` 读取官方 URL/版本/SHA256，下载 `steam_<ver>.tar.gz` 并校验，解出 bootstrap 到 `~/.local/share/Steam/`，全程无人值守、不需要图形会话；已装过则跳过。日志写 `logs/`。
+Debian 仓库的 `steam-installer` 只装引导器，菜单图标显示 "Install Steam"，必须完成 bootstrap 才会下载真正的客户端。直接跑 `steam` 会弹 zenity 确认框（"Steam 是专有软件…"），SSH/无图形环境下没人点就卡死。`07-steam.sh` 复刻引导脚本的逻辑：从 `/usr/games/steam` 读取官方 URL/版本/SHA256，下载 `steam_<ver>.tar.gz` 并校验，解出 bootstrap 到 `~/.local/share/Steam/`，全程无人值守、不需要图形会话；已装过则跳过。它还会把 `/usr/share/applications/steam.desktop` 的 `Name=Install Steam` 改成 `Name=Steam`，并清掉 GNOME 软件的 appstream 缓存（否则「软件」里一直显示旧名字）。客户端的第一次自更新（约 500MB）仍是 Steam 自己下的。日志写 `logs/`。
+
+### 08-gnome-layout.sh — 应用网格布局与收藏
+
+GNOME「显示应用程序」的**排列顺序**是 Shell 自己按显示名排的（跟随 `LANG` 的本地化排序，中文按拼音），不是能随便拖的；能自定义并落盘的只有两处：
+
+- `org.gnome.shell favorite-apps`：左侧 dock 固定了哪些、按什么顺序；
+- `org.gnome.shell app-picker-layout`：应用网格里每个图标的位置，以及**文件夹**（把一个图标拖到另一个图标上就成文件夹，比如把微信/Obsidian 拖进一个自建文件夹）。
+
+所以「先在虚拟机里手工拖动整理好，再把数据备份出来」是可行且更省事的做法：整理完跑 `./08-gnome-layout.sh --export`，它把这两个键原样写成 `desktop/gnome-layout.env`；新机器装完桌面后 `./08-gnome-layout.sh`（或 `run-all` 走到 08）自动套回去。`--export` 之后要手工再加图标/改文件夹，重新 export 一次即可，文件是可读的 GVariant 文本，也能直接编辑。
 
 ---
 
@@ -196,6 +211,7 @@ Debian 仓库的 `steam-installer` 只装引导器，菜单图标显示 "Install
 | `DOCKER_MIRROR` | daocloud | Docker Hub 直连不通时的加速器 |
 | `RUOYI_DIR` | `~/projects/RuoYi-Cloud` | 04 只用来打印提示；WSL 下自动找 `/mnt/d/projects/RuoYi-Cloud` |
 | `VSCODE_DEB_URL` / `WECHAT_DEB_URL` / `FLCLASH_DEB_URL` | 空 | 覆盖默认下载地址；GitHub 不通时给 FlClash 指个本地/镜像 deb |
+| `ZED_TARBALL_URL` / `OPENCODE_TARBALL_URL` | 空 | 覆盖 Zed / opencode 的默认安装包地址（Zed 默认 `zed.dev`，opencode 默认 GitHub latest 直链，直链失败会自动走 npm 镜像） |
 | `APPS_BASE` / `APPS_PLUS` | 见上表 | 应用分组 |
 | `STEAM_AUTOSTART` | 0 | 0 = 脚本写一份 `Hidden=true` 屏蔽 Steam 自启；1 = 不干预 |
 | `IMPORT_SOURCES` | `$SCRIPT_DIR/imports` | 配置源目录，可写多个（含 `/mnt/d/...`） |
@@ -285,6 +301,18 @@ hide path        # 打印两个路径
 ```
 
 **Masterkey 不落盘、密码不落盘**，这是刻意的：所以**不做开机自动挂载**。自动挂载就得把密码或 keyfile 存在磁盘上，等于把加密的意义抹掉。要常驻就把 `hide` 挂在 tmux/screen 里；关机/重启后重新 `hide` 输密码即可。
+
+### 让 VS Code / opencode 的数据落在密库
+
+`~/vault` 挂载好之后，用这两个封装脚本启动，数据就不会散在家目录：
+
+```bash
+hide &            # 先在另一个终端挂载，别关
+code-vault        # VS Code：user-data / 扩展 都在 ~/vault/.vscode
+opencode-vault    # opencode：config/data/state/cache 都在 ~/vault/.opencode，cwd 是 ~/vault/work/opencode
+```
+
+两个脚本都先检查 `mountpoint ~/vault`，没挂载就直接退出并提示先 `hide`——不会悄悄写到明文家目录。`code-vault` 额外把 `--user-data-dir`、`--extensions-dir` 指进密库，`opencode-vault` 则重设 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME`。密库卸载后这些数据随明文一起消失，只留在密文里。
 
 建库有三种走法：`VAULT_PASSWORD` 留空且 `VAULT_INIT=1` 时，06 在建完目录后问一句「现在初始化？」，答 Y 就走 `hide init --no-mount`（不挂载、不阻塞），初始化前先提示「Masterkey 不要截图/录屏/保存终端输出」，打印完还会停住等你确认抄好；非交互（管道、重定向）和 `run-all --yes` 直接跳过，跑完手动 `hide init`。
 

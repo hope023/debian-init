@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================
-# run-all.sh — 依次执行 01/02/03/03-plus/04/05/06
+# run-all.sh — 依次执行 01/02/03/03-plus/04/05/06/07/08
 # 用法：./run-all.sh [--yes] [--no-desktop]
 #   --yes         不逐段询问（06 只装 hide，不初始化密库）
-#   --no-desktop  跳过 02-desktop 和 03-apps-plus（WSL / 无图形界面）
+#   --no-desktop  跳过 02-desktop、03-apps-plus、07-steam、08-gnome-layout（WSL / 无图形界面）
 # 说明：WSL 里自动按 --no-desktop 处理；run-wsl-all.sh 是本脚本的简写入口
 # =============================================================
 
@@ -50,6 +50,11 @@ else
   SCRIPTS+=(03-apps.sh)
 fi
 SCRIPTS+=(04-docker.sh 05-imports.sh 06-vault.sh)
+# 07 只把 Steam 引导器之后的客户端本体补齐（无人值守，不需要图形会话），
+# 08 套用 desktop/gnome-layout.env 里记的图标布局与 dock 收藏；有桌面的机器才跑
+if [[ "$NO_DESKTOP" -eq 0 ]]; then
+  SCRIPTS+=(07-steam.sh 08-gnome-layout.sh)
+fi
 
 FAILED_SCRIPTS=()
 
