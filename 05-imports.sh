@@ -81,6 +81,8 @@ backup_target() {
   mkdir -p "$dir"
   if tar -czf "$dir/$name-$ts.tar.gz" -C "$(dirname "$target")" "$(basename "$target")" 2>/dev/null; then
     info "$name 原有配置已备份：$dir/$name-$ts.tar.gz"
+    # 同一应用只留最近 10 份，免得反复跑 05 把磁盘堆满
+    ls -1t "$dir/$name"-*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f
   else
     warn "$name 备份失败，继续导入（$target）"
   fi
@@ -114,6 +116,12 @@ import_rel() {
   fi
 
   target="$HOME/$rel"
+  # 已经和快照一模一样：不重复覆盖、也不重复备份（重复执行 05 就是无害的）
+  if [[ -d "$target" ]] && diff -rq "$src" "$target" >/dev/null 2>&1; then
+    ok "$rel 已与快照一致，跳过"
+    return 0
+  fi
+
   if [[ -d "$target" ]] && [[ -n "$(find "$target" -type f -print -quit 2>/dev/null)" ]]; then
     backup_target "$target" "$(name_of "$rel")"
   fi
@@ -145,7 +153,13 @@ export_rel() {
 
   dst="$SCRIPT_DIR/imports/home/$rel"
   mkdir -p "$dst"
-  if ! cp -a "$src"/. "$dst"/; then
+  # 用 rsync --delete 让快照跟着源目录"同步"：源里删掉的文件，快照里也消失，避免旧缓存一直躺在快照里
+  if command -v rsync >/dev/null 2>&1; then
+    if ! rsync -a --delete --exclude='.export-meta' "$src"/ "$dst"/; then
+      warn "导出失败：$src → $dst"
+      return 1
+    fi
+  elif ! cp -a "$src"/. "$dst"/; then
     warn "导出失败：$src → $dst"
     return 1
   fi
