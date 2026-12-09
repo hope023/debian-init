@@ -22,7 +22,7 @@ IMPORT_SOURCES="${IMPORT_SOURCES:-$SCRIPT_DIR/imports}"
 # 要导入哪些目录，空格分隔；"名字" 或 "名字=相对家目录的路径"
 IMPORT_ITEMS="${IMPORT_ITEMS:-}"
 # 复制时跳过的东西（通配符）；用来挡 Windows 的二进制缓存、日志、JVM、WAL 文件
-IMPORT_SKIP="${IMPORT_SKIP:-*cache* *Cache* logs *.log *.tmp *.lock *-wal *-shm *.pid}"
+IMPORT_SKIP="${IMPORT_SKIP:-*cache* *Cache* logs *.log *.tmp *.lock *.pid}"
 
 FAILED=()
 
@@ -148,9 +148,14 @@ export_one() {
   # 导出时比导入多删一轮运行态：缓存/日志/锁/socket/Singleton 进仓库没有意义
   find "$dst" -type d \( -name '*Cache*' -o -name '*cache*' -o -name 'logs' -o -name 'log' \) \
     -prune -exec rm -rf {} + 2>/dev/null || true
-  find "$dst" -type f \( -name '*.log' -o -name '*-wal' -o -name '*-shm' -o -name '*.lock' \
+  find "$dst" -type f \( -name '*.log' -o -name '*.lock' \
     -o -name '*.pid' -o -name 'Singleton*' -o -name '*.sock' \) -delete 2>/dev/null || true
   prune_skipped "$dst"
+
+  # SQLite 的 -wal/-shm 不能删：里面可能有还没 checkpoint 的数据，删了库就少一截
+  if find "$dst" -type f \( -name '*-wal' -o -name '*-shm' \) -print -quit 2>/dev/null | grep -q .; then
+    warn "$name 里有 -wal/-shm：导出时应用多半没完全退出，建议关掉应用再导一次（这次先原样保留）"
+  fi
 
   if find "$dst" -maxdepth 4 \( -iname '*token*' -o -iname '*secret*' -o -iname '*.pem' \) -print -quit 2>/dev/null | grep -q .; then
     warn "$name 里可能有 token/secret 文件：导出内容会进 git，确认过再提交"

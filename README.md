@@ -231,11 +231,12 @@ GNOME「显示应用程序」的**排列顺序**是 Shell 自己按显示名排�
 
 1. 在 `IMPORT_SOURCES`（默认仓库里的 `imports/`，可写多个，比如 `/mnt/d/hope/AppData/Roaming`）里按**文件夹名**找源目录。
 2. `IMPORT_ITEMS` 每项一项：
-   - `com.dbx.app` → 目标 `~/.config/com.dbx.app`
-   - `Steam=.local/share/Steam` → 目标 `~/.local/share/Steam`（目标不在 `~/.config` 时用等号指定，路径相对家目录，不能写绝对路径、不能带 `..`）
+   - `com.dbx.app=.local/share/com.dbx.app` → 从 `imports/com.dbx.app` 拷到 `~/.local/share/com.dbx.app`（DBX 是 Tauri 应用，Linux 侧数据在 XDG data 目录，**不是** `~/.config`）
+   - `zed=.config/zed` → 拷到 `~/.config/zed`
+   - 目标不在 `~/.config` 时一律用等号指定，路径相对家目录，不能写绝对路径、不能带 `..`
 3. 目标目录不存在就直接建；已存在则先打一份 tar 备份到 `~/.local/state/debian-init/imports-backup/<名字>-<时间>.tar.gz`，再按文件合并覆盖。
 4. 复制后清理 `desktop.ini`、`Thumbs.db`、`*:Zone.Identifier`，再 `chmod -R u+rwX,go-rwx`（drvfs 下一律 0777，不修等于把配置摊给全机读）。
-5. `IMPORT_SKIP` 里列的通配符会被删掉：带 `/` 的按相对路径匹配（`*/plugins/.runtime/*`），不带的按文件名匹配（`*.zip`、`jre-*`）。默认已挡 `*cache* *Cache* logs *.log *.tmp *.lock *-wal *-shm *.pid`；同时会对残留的 `*.exe`/`*.dll`/`*.zip`/`jre-*`/`*-wal`/缓存目录打一条提醒。
+5. `IMPORT_SKIP` 里列的通配符会被删掉：带 `/` 的按相对路径匹配（`*/plugins/.runtime/*`），不带的按文件名匹配（`*.zip`、`jre-*`）。默认已挡 `*cache* *Cache* logs *.log *.tmp *.lock *.pid`；**`*-wal`/`*-shm` 不要加**（SQLite 未 checkpoint 的数据在里面，删了库会少一截）。同时会对残留的 `*.exe`/`*.dll`/`*.zip`/`jre-*`/缓存目录打一条提醒。
 
 ### 反向导出：`./05-imports.sh --export`
 
@@ -245,12 +246,23 @@ GNOME「显示应用程序」的**排列顺序**是 Shell 自己按显示名排�
 ./05-imports.sh --export      # 按 IMPORT_ITEMS 把 ~/<路径> 收回仓库 imports/<名字>/
 ```
 
-- 导出会比导入多删一轮运行态：`*Cache*`、`*cache*`、`logs`、`*.log`、`*.lock`、`*.pid`、`*.sock`、`*-wal`、`*-shm`、`Singleton*`，避免把缓存和锁文件提交进 git。
+- 导出会比导入多删一轮运行态：`*Cache*`、`*cache*`、`logs`、`*.log`、`*.lock`、`*.pid`、`*.sock`、`Singleton*`，避免把缓存和锁文件提交进 git；但 `dbx.db-wal`/`-shm` 会保留（里面可能有没落盘的数据），发现它们会提醒你「先把应用关掉再导一次」。
 - 目录里若出现 `*token*` / `*secret*` / `*.pem`，会提醒你「这些会进 git，确认后再提交」。
 - 每个导出目录写一个 `.export-meta`（来源路径、主机名、时间），方便判断基线是哪台机器什么时候的。
 - 目录不存在时只警告、不算失败（应用没运行过就没有配置），逐项继续。
 
 这样新机初始化的顺序就是：**旧机 `--export` → 提交 → 新机跑 `05-imports.sh`**，配置基线跟着仓库走，不用手工 `scp`。
+
+### Windows → Linux 路径对照（只搬「配置」，不搬「运行环境」）
+
+| 应用 | Windows 侧 | Linux 侧（本方案） | 值得带 | 别带 |
+| --- | --- | --- | --- | --- |
+| DBX | `%APPDATA%\com.dbx.app` | `~/.local/share/com.dbx.app`（Tauri 的 XDG data 目录） | `dbx.db` + `dbx.db-wal` + `dbx.db-shm`（先把 DBX 完全退出再拷） | `agent\`（Windows JRE）、`plugins\`、`plugin-data\`、`*.bak-*`、`secret.key`、`mcp-http-token`、`.window-state.json`、`WebKitCache`、`localstorage` |
+| Zed | `%APPDATA%\Zed` | `~/.config/zed` | `settings.json`、`AGENTS.md`、`themes\` | 没有别的，剩的都可丢 |
+| VS Code | `%APPDATA%\Code\User` | `~/vault/.vscode/user-data/User`（用 `code-vault` 时） | `settings.json`、`keybindings.json`、`snippets\` | `workspaceStorage`、`globalStorage`、`Cache`、`extensions`（扩展是平台二进制） |
+| opencode | — | `~/vault/.opencode`（用 `opencode-vault` 时） | 基本不用搬 | 登录态/会话带平台与密钥绑定，进去重新登录更省事 |
+
+文本配置（JSON/TOML）基本跨平台通用；SQLite（`dbx.db`）结构一样，但要「应用退出后连同 `-wal`/`-shm` 一起拷」才一致。Windows 专用的二进制、JRE、WebView 缓存、DPAPI 加密过的 `secret.key` 搬过去只会坏。
 
 ### 放进 `imports/` 的目录：能用，但别整目录搬
 
