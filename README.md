@@ -75,8 +75,8 @@ WSL / 无桌面环境：
 | `00-preseed.sh` | 从 config.env 读密码，生成 Debian 自动安装应答文件 preseed.cfg（不在 run-all 序列里，装系统前用） | — | `preseed.cfg`（600） |
 | `01-base.sh` | 换 APT 源、装命令行基础包、Git 身份、nvm+Node LTS、SDKMAN+JDK 8/17/21+Maven、Rust、Python | 跑 | `~/.nvm`、`~/.sdkman`、`~/.cargo`、`~/.bashrc` |
 | `02-desktop.sh` | GNOME + GDM3（Wayland 默认，也装 Xorg 会话）、显卡/无线固件、中文字体、locale/时区、fcitx5 拼音 | 跳过 | 可登录的图形桌面 |
-| `03-apps.sh` | base 组应用：VS Code、DBX、`debs/` 里的本地包 | 跑 | 开发工具 |
-| `03-apps-plus.sh` | plus 组应用：Firefox、微信、Obsidian、FlClash、Hoppscotch、Helium、Steam、Handy、OBS、Timeshift、小工具 | 跳过 | 日常桌面软件 |
+| `03-apps.sh` | base 组应用：VS Code、`debs/` 里的本地包 | 跑 | 开发工具 |
+| `03-apps-plus.sh` | plus 组应用：Firefox、微信、DBX、Obsidian、FlClash、Hoppscotch、Helium、Steam、Handy、OBS、Timeshift、小工具 | 跳过 | 日常桌面软件 |
 | `04-docker.sh` | docker.io + compose v2 + 镜像加速 + 拉 RuoYi 中间件镜像 | 跑 | `/etc/docker/daemon.json`、4 个镜像 |
 | `05-imports.sh` | 把 `imports/home`（家目录快照）按相对路径拷回 `~`；`--export` 反向导出当前配置进快照 | 跑 | 应用配置基线 |
 | `06-vault.sh` | 装 gocryptfs、建 `~/vault` 密库、安装 `hide` 命令 | 跑 | `~/.local/bin/hide` |
@@ -123,8 +123,8 @@ WSL / 无桌面环境：
 
 两个脚本都是薄入口，逻辑全在 `lib/apps.sh`，分组清单在 `config.env`：
 
-- `APPS_BASE` 默认 `vscode dbx local_debs` —— 桌面和 WSL 都装。
-- `APPS_PLUS` 默认 `firefox wechat obsidian flclash hoppscotch helium steam handy obs timeshift extras zed opencode video` —— 要图形界面或与宿主机重复，只在真机装。
+- `APPS_BASE` 默认 `vscode local_debs` —— 桌面和 WSL 都装。
+- `APPS_PLUS` 默认 `firefox wechat dbx obsidian flclash hoppscotch helium steam handy obs timeshift extras zed opencode video` —— 要图形界面或与宿主机重复，只在真机装（DBX 是 Tauri GUI 程序，放这里，WSL 里不装）。
 
 名字就是 `install_<名字>` 函数名，写错只会警告跳过。想换边（比如把 `helium` 弄进 WSL），改这两行字就行。
 
