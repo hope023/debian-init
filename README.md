@@ -146,7 +146,7 @@ WSL / 无桌面环境：
 | `opencode` | opencode CLI（v2） | GitHub `anomalyco/opencode` 的 `latest/download` 直链；直链不通自动退到 npm 镜像的 `@opencode/cli-linux-x64` |
 | `video` | GNOME 自带「视频」（Totem）+ 常用解码插件 | Debian 仓库（`gstreamer1.0-libav/plugins-*`） |
 
-另外 `vscode` 和 `opencode` 各带一个密库启动器：`~/.local/bin/code-vault`、`~/.local/bin/opencode-vault`。它们会先确认 `~/vault` 已用 `hide` 挂载，再把数据/配置目录指进密库（VS Code 用 `--user-data-dir`/`--extensions-dir`，opencode 用 `XDG_CONFIG_HOME` 等），没挂载就直接报错退出，不会在家目录留下明文。
+另外 `vscode`、`opencode`、`video` 各带一个密库启动器：`~/.local/bin/code-vault`、`~/.local/bin/opencode-vault`、`~/.local/bin/video-vault`。它们会先确认 `~/vault` 已用 `hide` 挂载，再把数据/配置目录指进密库（VS Code 用 `--user-data-dir`/`--extensions-dir`，opencode 用全套 `XDG_*`，视频用 `XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME`），没挂载就直接报错退出，不会在家目录留下明文。
 
 ### 04-docker.sh — Docker 与 RuoYi 中间件
 
@@ -317,17 +317,22 @@ hide path        # 打印两个路径
 
 **Masterkey 不落盘、密码不落盘**，这是刻意的：所以**不做开机自动挂载**。自动挂载就得把密码或 keyfile 存在磁盘上，等于把加密的意义抹掉。要常驻就把 `hide` 挂在 tmux/screen 里；关机/重启后重新 `hide` 输密码即可。
 
-### 让 VS Code / opencode 的数据落在密库
+### 让 VS Code / opencode / 视频 的数据落在密库
 
-`~/vault` 挂载好之后，用这两个封装脚本启动，数据就不会散在家目录：
+`~/vault` 挂载好之后，用这三个封装脚本启动，数据就不会散在家目录：
 
 ```bash
 hide &            # 先在另一个终端挂载，别关
 code-vault        # VS Code：user-data / 扩展 都在 ~/vault/.vscode
 opencode-vault    # opencode：config/data/state/cache 都在 ~/vault/.opencode，cwd 是 ~/vault/work/opencode
+video-vault       # 视频（Totem）：data/cache/state 在 ~/vault/.video
 ```
 
-两个脚本都先检查 `mountpoint ~/vault`，没挂载就直接退出并提示先 `hide`——不会悄悄写到明文家目录。`code-vault` 额外把 `--user-data-dir`、`--extensions-dir` 指进密库，`opencode-vault` 则重设 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME`。密库卸载后这些数据随明文一起消失，只留在密文里。
+三个脚本都先检查 `mountpoint ~/vault`，没挂载就直接退出并提示先 `hide`——不会悄悄写到明文家目录。`code-vault` 额外把 `--user-data-dir`、`--extensions-dir` 指进密库，`opencode-vault` 则重设 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME`，`video-vault` 重设 `XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME`（媒体库索引 grilo 数据库、播放状态、着色器缓存都进密库）。密库卸载后这些数据随明文一起消失，只留在密文里。
+
+`video-vault` 的边界要说清楚：Totem 的偏好（音量、窗口尺寸，走 `org.gnome.totem` 的 dconf 键）由 dconf 守护进程统一写 `~/.config/dconf/user`，改 `XDG_CONFIG_HOME` 拦不住，这部分仍是明文，但里面没有文件名和播放历史。另外它也会照常往全局的 `~/.local/share/recently-used.xbel` 记一条最近打开——那是 GTK 全局记录，要彻底隔离得连 `HOME` 一起重定向，不值得。
+
+`video` 项还会在应用列表里加一个「视频（密库）」菜单项（`Exec=video-vault %U`），原来的「视频」保持原样不动。
 
 建库有三种走法：`VAULT_PASSWORD` 留空且 `VAULT_INIT=1` 时，06 在建完目录后问一句「现在初始化？」，答 Y 就走 `hide init --no-mount`（不挂载、不阻塞），初始化前先提示「Masterkey 不要截图/录屏/保存终端输出」，打印完还会停住等你确认抄好；非交互（管道、重定向）和 `run-all --yes` 直接跳过，跑完手动 `hide init`。
 

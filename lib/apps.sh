@@ -264,7 +264,34 @@ install_video() {
   fi
   apt_install_optional gstreamer1.0-libav gstreamer1.0-plugins-good \
     gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
+
+  install_video_vault
   ok "视频（Totem）可用，常用解码插件已补"
+}
+
+install_video_vault() {
+  local src="$SCRIPT_DIR/wrappers/video-vault.sh" dst="$HOME/.local/bin/video-vault"
+  local desk="$HOME/.local/share/applications/video-vault.desktop"
+  if [[ ! -f "$src" ]]; then
+    warn "缺 $src，跳过 video-vault 封装"
+    return 0
+  fi
+  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+  install -m 755 "$src" "$dst"
+  # 应用列表里单列一个「视频（密库）」，点它才落密库；原来的「视频」保持原样
+  cat > "$desk" <<EOF
+[Desktop Entry]
+Type=Application
+Name=视频（密库）
+Comment=数据落在 ~/vault/.video（需先用 hide 挂载）
+Exec=$dst %U
+Icon=totem
+Terminal=false
+MimeType=video/*;
+Categories=AudioVideo;
+EOF
+  chmod 644 "$desk"
+  info "已装 $dst 与「视频（密库）」菜单项"
 }
 
 install_zed() {
