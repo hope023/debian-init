@@ -258,7 +258,7 @@ cp -a ~/.config/zed               ~/projects/linux/debian-init/imports/home/.con
 ./05-imports.sh --list             # 看快照里有什么、本机有没有
 ```
 
-- 目标已有文件时**先打 tar 备份**到 `~/.local/state/debian-init/imports-backup/`，再按文件合并覆盖；
+- 已与快照一致则跳过；不一致**以快照为准直接覆盖**，不备份、不留副本（要保留现场就先自己 `--export` 回快照）；
 - 复制后清 `desktop.ini` / `Thumbs.db` / `*:Zone.Identifier`，并 `chmod -R u+rwX,go-rwx`；
 - `IMPORT_SKIP`（默认 `*cache* *Cache* logs *.log *.tmp *.lock *.pid`）会剔除缓存、日志、锁；**别把 `*-wal`/`*-shm` 加进去**，SQLite 未 checkpoint 的数据在里面。
 

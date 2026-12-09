@@ -73,23 +73,6 @@ report_leftovers() {
   return 0
 }
 
-backup_target() {
-  local target="$1" name="$2" dir ts
-  dir="$HOME/.local/state/debian-init/imports-backup"
-  ts="$(date +%Y%m%d-%H%M%S)"
-  command -v tar >/dev/null 2>&1 || return 0
-  mkdir -p "$dir"
-  if tar -czf "$dir/$name-$ts.tar.gz" -C "$(dirname "$target")" "$(basename "$target")" 2>/dev/null; then
-    info "$name 原有配置已备份：$dir/$name-$ts.tar.gz"
-    # 同一应用只留最近 10 份，免得反复跑 05 把磁盘堆满
-    ls -1t "$dir/$name"-*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f
-  else
-    warn "$name 备份失败，继续导入（$target）"
-  fi
-}
-
-name_of() { printf '%s\n' "$(basename "$1")"; }
-
 # ---------- 路径来源 ----------
 # 没配 IMPORT_PATHS 时，从 imports/home 的结构自动认出常见的两类应用目录
 discover_paths() {
@@ -116,15 +99,13 @@ import_rel() {
   fi
 
   target="$HOME/$rel"
-  # 已经和快照一模一样：不重复覆盖、也不重复备份（重复执行 05 就是无害的）
+  # 已经和快照一模一样：不重复覆盖（重复执行 05 就是无害的）
   if [[ -d "$target" ]] && diff -rq "$src" "$target" >/dev/null 2>&1; then
     ok "$rel 已与快照一致，跳过"
     return 0
   fi
 
-  if [[ -d "$target" ]] && [[ -n "$(find "$target" -type f -print -quit 2>/dev/null)" ]]; then
-    backup_target "$target" "$(name_of "$rel")"
-  fi
+  # 不一致就以快照为准，直接覆盖；不备份、不留副本
   mkdir -p "$target"
   if ! cp -a "$src"/. "$target"/; then
     warn "复制失败：$src → $target"

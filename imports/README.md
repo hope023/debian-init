@@ -46,7 +46,7 @@ cp -a ~/.config/zed               ~/projects/linux/debian-init/imports/home/.con
 ./05-imports.sh --list               # 看快照里有什么、本机有没有
 ```
 
-导入前目标已有文件时，先打 tar 备份到 `~/.local/state/debian-init/imports-backup/`，再按文件合并覆盖；复制后统一 `chmod -R u+rwX,go-rwx`。
+导入时目标已与快照一致就跳过；不一致**以快照为准直接覆盖**，不备份、不留副本（要留住现状先用 `--export` 收进快照）；复制后统一 `chmod -R u+rwX,go-rwx`。
 
 ## 各应用的路径（Debian 实测）
 
