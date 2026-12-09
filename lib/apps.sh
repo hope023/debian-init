@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================
 # lib/apps.sh — 应用安装库（03-apps.sh / 03-apps-plus.sh 共用）
-#   base 组：桌面与 WSL 都装（默认 vscode / 本地 debs）
+#   base 组：桌面与 WSL 都装（默认 vscode / opencode / 本地 debs）
 #   plus 组：只在有图形桌面的真机上装（WSL 里没意义或与宿主机重复，DBX 等 GUI 程序放这里）
 #   分组清单在 config.env 的 APPS_BASE / APPS_PLUS 里，改清单不用改代码
 # =============================================================
@@ -309,7 +309,7 @@ install_zed() {
   fi
 
   local arch file url
-  case "$ARCH" in
+  case "${ARCH:-$(dpkg --print-architecture)}" in
     amd64|x86_64) arch="x86_64" ;;
     arm64|aarch64) arch="aarch64" ;;
     *) warn "Zed 没有 $ARCH 的官方包，跳过"; return 1 ;;
@@ -370,16 +370,20 @@ install_opencode_wrapper() {
 install_opencode() {
   install_opencode_wrapper
 
-  if [[ -x "$HOME/.opencode/bin/opencode" ]] || have opencode; then
-    ok "opencode 已安装"
-    return 0
+  if [[ "${OPENCODE_FORCE:-0}" != "1" ]]; then
+    if [[ -x "$HOME/.opencode/bin/opencode" ]] || have opencode; then
+      ok "opencode 已安装"
+      return 0
+    fi
+  else
+    info "OPENCODE_FORCE=1：忽略系统里已有的 opencode，重装官方 v2 包"
   fi
 
   local url file tmp arch
-  case "$ARCH" in
+  case "${ARCH:-$(dpkg --print-architecture)}" in
     amd64|x86_64) arch="x64" ;;
     arm64|aarch64) arch="arm64" ;;
-    *) warn "opencode 没有 $ARCH 的官方包，跳过"; return 1 ;;
+    *) warn "opencode 没有 ${ARCH:-未知} 的官方包，跳过"; return 1 ;;
   esac
 
   # 直接走 latest/download 的重定向地址，不需要 GitHub API（国内 API 常被限流/超时）
