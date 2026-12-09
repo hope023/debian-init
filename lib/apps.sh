@@ -9,11 +9,11 @@
 # ---------- 应用清单 ----------
 # 允许的名字：firefox vscode wechat obsidian flclash dbx hoppscotch
 #            helium steam handy obs timeshift extras local_debs
-#            zed opencode video（video=GNOME 自带「视频」Totem）
+#            zed opencode video libreoffice（video=GNOME 自带「视频」Totem）
 apps_in_group() {
   case "$1" in
-    base) printf '%s\n' "${APPS_BASE:-vscode dbx local_debs}" ;;
-    plus) printf '%s\n' "${APPS_PLUS:-firefox wechat obsidian flclash hoppscotch helium steam handy obs timeshift extras zed opencode video}" ;;
+    base) printf '%s\n' "${APPS_BASE:-vscode opencode local_debs}" ;;
+    plus) printf '%s\n' "${APPS_PLUS:-firefox wechat dbx obsidian flclash hoppscotch helium steam handy obs timeshift extras zed video libreoffice}" ;;
     *)    return 1 ;;
   esac
 }
@@ -255,7 +255,15 @@ install_extras() {
   ok "附加工具完成（AppIndicator 扩展供微信/FlClash 托盘图标）"
 }
 
-# ---------- 视频 / zed / opencode ----------
+# ---------- 办公 / 视频 / zed / opencode ----------
+install_libreoffice() {
+  # 完整套件（Writer/Calc/Impress/Draw）+ 中文语言包；headless 转换、宏都能用
+  ensure_apt_index libreoffice || { warn "APT 索引不可用，LibreOffice 跳过"; return 1; }
+  apt_install libreoffice libreoffice-l10n-zh-cn || return 1
+  ok "LibreOffice 已安装（含中文语言包）"
+  info "中文文档建议：另装 fonts-noto-cjk（02-desktop 已装），打开公文类 .docx 若字体错乱，把 Windows 的宋体/仿宋/黑体拷进 ~/.local/share/fonts 再 fc-cache -f"
+}
+
 install_video() {
   # GNOME 自带的「视频」= Totem；缺解码器时 MKV/HEVC 放不出来，顺便补常用 GStreamer 插件
   if ! have totem; then

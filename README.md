@@ -76,7 +76,7 @@ WSL / 无桌面环境：
 | `01-base.sh` | 换 APT 源、装命令行基础包、Git 身份、nvm+Node LTS、SDKMAN+JDK 8/17/21+Maven、Rust、Python | 跑 | `~/.nvm`、`~/.sdkman`、`~/.cargo`、`~/.bashrc` |
 | `02-desktop.sh` | GNOME + GDM3（Wayland 默认，也装 Xorg 会话）、显卡/无线固件、中文字体、locale/时区、fcitx5 拼音 | 跳过 | 可登录的图形桌面 |
 | `03-apps.sh` | base 组应用：VS Code、opencode CLI、`debs/` 里的本地包（桌面和 WSL 都跑） | 跑 | 开发工具 |
-| `03-apps-plus.sh` | plus 组应用：Firefox、微信、DBX、Obsidian、FlClash、Hoppscotch、Helium、Steam、Handy、OBS、Timeshift、Zed、视频 | 跳过 | 日常桌面软件 |
+| `03-apps-plus.sh` | plus 组应用：Firefox、微信、DBX、Obsidian、FlClash、Hoppscotch、Helium、Steam、Handy、OBS、Timeshift、Zed、视频、LibreOffice | 跳过 | 日常桌面软件 |
 | `04-docker.sh` | docker.io + compose v2 + 镜像加速 + 拉 RuoYi 中间件镜像 | 跑 | `/etc/docker/daemon.json`、4 个镜像 |
 | `05-imports.sh` | 把 `imports/home`（家目录快照）按相对路径拷回 `~`；`--export` 反向导出当前配置进快照 | 跑 | 应用配置基线 |
 | `06-vault.sh` | 装 gocryptfs、建 `~/vault` 密库、安装 `hide` 命令 | 跑 | `~/.local/bin/hide` |
@@ -124,7 +124,7 @@ WSL / 无桌面环境：
 两个脚本都是薄入口，逻辑全在 `lib/apps.sh`，分组清单在 `config.env`：
 
 - `APPS_BASE` 默认 `vscode opencode local_debs` —— 桌面和 WSL 都装（opencode 是终端程序，两边都要；配 `opencode-vault` 在密库里跑）。
-- `APPS_PLUS` 默认 `firefox wechat dbx obsidian flclash hoppscotch helium steam handy obs timeshift extras zed video` —— 要图形界面或与宿主机重复，只在真机装（DBX 是 Tauri GUI 程序，放这里，WSL 里不装）。
+- `APPS_PLUS` 默认 `firefox wechat dbx obsidian flclash hoppscotch helium steam handy obs timeshift extras zed video libreoffice` —— 要图形界面或与宿主机重复，只在真机装（DBX 是 Tauri GUI 程序，放这里，WSL 里不装）。
 
 名字就是 `install_<名字>` 函数名，写错只会警告跳过。想换边（比如把 `helium` 弄进 WSL），改这两行字就行。
 
@@ -147,6 +147,7 @@ WSL / 无桌面环境：
 | `zed` | Zed 编辑器 | `zed.dev` 官方 tar.gz → `~/.local/zed.app`，命令 `zed`；慢/不通时可用 `ZED_TARBALL_URL` 换镜像。依赖 Vulkan 渲染：只有 `/usr/share/vulkan/icd.d` 下一个驱动都没有时（Hyper-V 这类无 GPU 虚拟机）才补 `mesa-vulkan-drivers`，真机有 Intel/AMD/NVIDIA 的 ICD 就跳过 |
 | `opencode` | opencode CLI（v2） | GitHub `anomalyco/opencode` 的 `latest/download` 直链；直链不通自动退到 npm 镜像的 `@opencode/cli-linux-x64` |
 | `video` | GNOME 自带「视频」（Totem）+ 常用解码插件 | Debian 仓库（`gstreamer1.0-libav/plugins-*`） |
+| `libreoffice` | LibreOffice 完整套件 + 中文语言包 | Debian 仓库（`libreoffice libreoffice-l10n-zh-cn`） |
 
 另外 `vscode`、`opencode`、`video` 各带一个密库启动器：`~/.local/bin/code-vault`、`~/.local/bin/opencode-vault`、`~/.local/bin/video-vault`。它们会先确认 `~/vault` 已用 `hide` 挂载，再把数据/配置目录指进密库（VS Code 用 `--user-data-dir`/`--extensions-dir`，opencode 用全套 `XDG_*`，视频用 `XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME`），没挂载就直接报错退出，不会在家目录留下明文。
 
