@@ -233,9 +233,24 @@ GNOME「显示应用程序」的**排列顺序**是 Shell 自己按显示名排�
 2. `IMPORT_ITEMS` 每项一项：
    - `com.dbx.app` → 目标 `~/.config/com.dbx.app`
    - `Steam=.local/share/Steam` → 目标 `~/.local/share/Steam`（目标不在 `~/.config` 时用等号指定，路径相对家目录，不能写绝对路径、不能带 `..`）
-3. 目标目录不存在就直接建；已存在则按文件合并覆盖（不做整目录替换，也不留备份）。
+3. 目标目录不存在就直接建；已存在则先打一份 tar 备份到 `~/.local/state/debian-init/imports-backup/<名字>-<时间>.tar.gz`，再按文件合并覆盖。
 4. 复制后清理 `desktop.ini`、`Thumbs.db`、`*:Zone.Identifier`，再 `chmod -R u+rwX,go-rwx`（drvfs 下一律 0777，不修等于把配置摊给全机读）。
-5. `IMPORT_SKIP` 里列的通配符会被删掉：带 `/` 的按相对路径匹配（`*/plugins/.runtime/*`），不带的按文件名匹配（`*.zip`、`jre-*`）。同时会对残留的 `*.exe`/`*.dll`/`*.zip`/`jre-*`/`*-wal`/缓存目录打一条提醒。
+5. `IMPORT_SKIP` 里列的通配符会被删掉：带 `/` 的按相对路径匹配（`*/plugins/.runtime/*`），不带的按文件名匹配（`*.zip`、`jre-*`）。默认已挡 `*cache* *Cache* logs *.log *.tmp *.lock *-wal *-shm *.pid`；同时会对残留的 `*.exe`/`*.dll`/`*.zip`/`jre-*`/`*-wal`/缓存目录打一条提醒。
+
+### 反向导出：`./05-imports.sh --export`
+
+在已经配好的机器（比如现在这台 Debian 虚拟机）上跑：
+
+```bash
+./05-imports.sh --export      # 按 IMPORT_ITEMS 把 ~/<路径> 收回仓库 imports/<名字>/
+```
+
+- 导出会比导入多删一轮运行态：`*Cache*`、`*cache*`、`logs`、`*.log`、`*.lock`、`*.pid`、`*.sock`、`*-wal`、`*-shm`、`Singleton*`，避免把缓存和锁文件提交进 git。
+- 目录里若出现 `*token*` / `*secret*` / `*.pem`，会提醒你「这些会进 git，确认后再提交」。
+- 每个导出目录写一个 `.export-meta`（来源路径、主机名、时间），方便判断基线是哪台机器什么时候的。
+- 目录不存在时只警告、不算失败（应用没运行过就没有配置），逐项继续。
+
+这样新机初始化的顺序就是：**旧机 `--export` → 提交 → 新机跑 `05-imports.sh`**，配置基线跟着仓库走，不用手工 `scp`。
 
 ### 放进 `imports/` 的目录：能用，但别整目录搬
 
