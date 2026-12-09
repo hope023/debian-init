@@ -214,9 +214,9 @@ GNOME「显示应用程序」的**排列顺序**是 Shell 自己按显示名排�
 | `ZED_TARBALL_URL` / `OPENCODE_TARBALL_URL` | 空 | 覆盖 Zed / opencode 的默认安装包地址（Zed 默认 `zed.dev`，opencode 默认 GitHub latest 直链，直链失败会自动走 npm 镜像） |
 | `APPS_BASE` / `APPS_PLUS` | 见上表 | 应用分组 |
 | `STEAM_AUTOSTART` | 0 | 0 = 脚本写一份 `Hidden=true` 屏蔽 Steam 自启；1 = 不干预 |
-| `IMPORT_SOURCES` | `$SCRIPT_DIR/imports` | 配置源目录，可写多个（含 `/mnt/d/...`） |
-| `IMPORT_ITEMS` | `com.dbx.app` | 要导入的目录，`名字` 或 `名字=相对家目录的路径` |
-| `IMPORT_SKIP` | 空 | 复制时排除的通配符（见第六节） |
+| `IMPORT_SOURCES` | `$SCRIPT_DIR/imports/home` | 家目录快照的根，可写多个（按顺序找） |
+| `IMPORT_PATHS` | 空 | 要导入/导出的相对家目录路径，空格分隔；留空则自动识别 `.config/<app>`、`.local/share/<app>` |
+| `IMPORT_SKIP` | `*cache* *Cache* logs *.log *.tmp *.lock *.pid` | 复制时排除的通配符（见第六节） |
 | `VAULT_ENABLE` | 1 | 0 = 不装密库 |
 | `VAULT_CIPHER` / `VAULT_MOUNT` | `~/.local/share/hide/cipher` / `~/vault` | 见第七节 |
 | `VAULT_INIT` | 1 | 交互终端里问一句要不要现在建库；`run-all --yes` 时强制为 0（除非配了 `VAULT_PASSWORD`） |
@@ -225,75 +225,63 @@ GNOME「显示应用程序」的**排列顺序**是 Shell 自己按显示名排�
 
 ---
 
-## 六、软件配置导入（05）
+## 六、软件配置初始化（05）
 
-### 它是怎么找的
+### 目录规划：`imports/home` 就是 `~` 的镜像
 
-1. 在 `IMPORT_SOURCES`（默认仓库里的 `imports/`，可写多个，比如 `/mnt/d/hope/AppData/Roaming`）里按**文件夹名**找源目录。
-2. `IMPORT_ITEMS` 每项一项：
-   - `com.dbx.app=.local/share/com.dbx.app` → 从 `imports/com.dbx.app` 拷到 `~/.local/share/com.dbx.app`（DBX 是 Tauri 应用，Linux 侧数据在 XDG data 目录，**不是** `~/.config`）
-   - `zed=.config/zed` → 拷到 `~/.config/zed`
-   - 目标不在 `~/.config` 时一律用等号指定，路径相对家目录，不能写绝对路径、不能带 `..`
-3. 目标目录不存在就直接建；已存在则先打一份 tar 备份到 `~/.local/state/debian-init/imports-backup/<名字>-<时间>.tar.gz`，再按文件合并覆盖。
-4. 复制后清理 `desktop.ini`、`Thumbs.db`、`*:Zone.Identifier`，再 `chmod -R u+rwX,go-rwx`（drvfs 下一律 0777，不修等于把配置摊给全机读）。
-5. `IMPORT_SKIP` 里列的通配符会被删掉：带 `/` 的按相对路径匹配（`*/plugins/.runtime/*`），不带的按文件名匹配（`*.zip`、`jre-*`）。默认已挡 `*cache* *Cache* logs *.log *.tmp *.lock *.pid`；**`*-wal`/`*-shm` 不要加**（SQLite 未 checkpoint 的数据在里面，删了库会少一截）。同时会对残留的 `*.exe`/`*.dll`/`*.zip`/`jre-*`/缓存目录打一条提醒。
+不再用「目录名 → 猜路径」的映射，直接按家目录结构存：
 
-### 反向导出：`./05-imports.sh --export`
-
-在已经配好的机器（比如现在这台 Debian 虚拟机）上跑：
-
-```bash
-./05-imports.sh --export      # 按 IMPORT_ITEMS 把 ~/<路径> 收回仓库 imports/<名字>/
+```
+imports/
+├── home/                              # ← 家目录快照
+│   ├── .local/share/com.dbx.app/      #   → ~/.local/share/com.dbx.app
+│   │   └── dbx.db
+│   └── .config/zed/                   #   → ~/.config/zed
+│       └── settings.json
+└── manifest.txt                       # --export 每次追加：路径、主机、时间、文件数、体积
 ```
 
-- 导出会比导入多删一轮运行态：`*Cache*`、`*cache*`、`logs`、`*.log`、`*.lock`、`*.pid`、`*.sock`、`Singleton*`，避免把缓存和锁文件提交进 git；但 `dbx.db-wal`/`-shm` 会保留（里面可能有没落盘的数据），发现它们会提醒你「先把应用关掉再导一次」。
-- 目录里若出现 `*token*` / `*secret*` / `*.pem`，会提醒你「这些会进 git，确认后再提交」。
-- 每个导出目录写一个 `.export-meta`（来源路径、主机名、时间），方便判断基线是哪台机器什么时候的。
-- 目录不存在时只警告、不算失败（应用没运行过就没有配置），逐项继续。
+**放数据就一步**：把整个目录按同样的相对路径拷进 `imports/home/`，例如
 
-这样新机初始化的顺序就是：**旧机 `--export` → 提交 → 新机跑 `05-imports.sh`**，配置基线跟着仓库走，不用手工 `scp`。
+```bash
+cp -a ~/.local/share/com.dbx.app  ~/projects/linux/debian-init/imports/home/.local/share/
+cp -a ~/.config/zed               ~/projects/linux/debian-init/imports/home/.config/
+```
 
-### Windows → Linux 路径对照（只搬「配置」，不搬「运行环境」）
+路径清单可以写在 `config.env` 的 `IMPORT_PATHS`（相对家目录，空格分隔）；不写也行，脚本会自动识别 `imports/home/.config/<app>` 和 `imports/home/.local/share/<app>` 这两类。
 
-| 应用 | Windows 侧 | Linux 侧（本方案） | 值得带 | 别带 |
-| --- | --- | --- | --- | --- |
-| DBX | `%APPDATA%\com.dbx.app` | `~/.local/share/com.dbx.app`（Tauri 的 XDG data 目录） | `dbx.db` + `dbx.db-wal` + `dbx.db-shm`（先把 DBX 完全退出再拷） | `agent\`（Windows JRE）、`plugins\`、`plugin-data\`、`*.bak-*`、`secret.key`、`mcp-http-token`、`.window-state.json`、`WebKitCache`、`localstorage` |
-| Zed | `%APPDATA%\Zed` | `~/.config/zed` | `settings.json`、`AGENTS.md`、`themes\` | 没有别的，剩的都可丢 |
-| VS Code | `%APPDATA%\Code\User` | `~/vault/.vscode/user-data/User`（用 `code-vault` 时） | `settings.json`、`keybindings.json`、`snippets\` | `workspaceStorage`、`globalStorage`、`Cache`、`extensions`（扩展是平台二进制） |
-| opencode | — | `~/vault/.opencode`（用 `opencode-vault` 时） | 基本不用搬 | 登录态/会话带平台与密钥绑定，进去重新登录更省事 |
+### 导入（新机初始化）
 
-文本配置（JSON/TOML）基本跨平台通用；SQLite（`dbx.db`）结构一样，但要「应用退出后连同 `-wal`/`-shm` 一起拷」才一致。Windows 专用的二进制、JRE、WebView 缓存、DPAPI 加密过的 `secret.key` 搬过去只会坏。
+```bash
+./05-imports.sh                    # 按 IMPORT_PATHS 或自动识别
+./05-imports.sh .config/zed        # 只导一个路径
+./05-imports.sh --list             # 看快照里有什么、本机有没有
+```
 
-### 放进 `imports/` 的目录：能用，但别整目录搬
+- 目标已有文件时**先打 tar 备份**到 `~/.local/state/debian-init/imports-backup/`，再按文件合并覆盖；
+- 复制后清 `desktop.ini` / `Thumbs.db` / `*:Zone.Identifier`，并 `chmod -R u+rwX,go-rwx`；
+- `IMPORT_SKIP`（默认 `*cache* *Cache* logs *.log *.tmp *.lock *.pid`）会剔除缓存、日志、锁；**别把 `*-wal`/`*-shm` 加进去**，SQLite 未 checkpoint 的数据在里面。
 
-先说结论：**有用，但只有少数文件有用。**从 Windows 直接拷来的目录里混着 Windows 二进制、缓存、日志、锁文件和凭据；整目录复制会把垃圾一起带进 Linux，而且很可能让 App 认为「这个库是坏的」。
+### 反向导出（生成快照）
 
-逐个看（以常见的三个目录为例）：
+```bash
+./05-imports.sh --export .local/share/com.dbx.app .config/zed
+```
 
-| 目录 | 值得带 | 别带 | 说明 |
+从 `~` 收回仓库，自动删缓存/日志/锁/socket，`-wal`/`-shm` 保留并提醒「先退出应用再导一次」；出现 `*token*`/`*secret*`/`*.pem` 会提示「会进 git」。每个路径追加一行到 `imports/manifest.txt`。
+
+流程固定为：**配好的 Debian 机器上 `--export` → 提交 `imports/home` → 新机跑 `05-imports.sh`**，全程不碰 Windows 侧的目录。
+
+### 各应用的路径（Debian 实测）
+
+| 应用 | 家目录相对路径 | 值得进快照 | 别进 |
 | --- | --- | --- | --- |
-| `com.dbx.app` | `dbx.db`（连接/插件数据，SQLite） | `agent/jre-21`（Windows JRE）、`plugins/.runtime`、`*.log`、`*-wal`/`*-shm`、`secret.key.bak-*`、`mcp-http-token` | WAL/SHM 是运行时事务文件，必须在 Windows 端退出 DBX 后一起拷才一致；`secret.key` 是加密连接密码用的，若 Linux 端读不出已保存的密码，再把 `secret.key` 单独带过去试 |
-| `ai.l0ng.openidea` | `settings.toml` | `recent.json`、`.window-state.json`（Windows 盘符路径 + 窗口坐标）、`plugins/market-index.json`（1MB 缓存）、`git-credentials.json`（凭据）、`*.lock`、`consoles/`、`scratches/` | 带过去只会出现「项目不存在」和多余缓存 |
-| `io.hoppscotch.desktop` | 基本没有可直接用的 | `bundles/hoppscotch.zip`（35M Windows 包）、`cache/`、`temp/`、`backup/` | 它的请求集合在浏览器存储（IndexedDB）里，跨平台不一定能读；用 App 自带的备份/账号同步更稳 |
+| DBX | `.local/share/com.dbx.app`（Tauri 的 XDG data，不是 `.config`） | `dbx.db`（+ `-wal`/`-shm`，退出应用后再导） | `WebKitCache`、`localstorage`、`databases/indexeddb`、`database-backups/*.lease`、`mcp-*-port`、`hsts-storage.sqlite` |
+| Zed | `.config/zed` | `settings.json`、`AGENTS.md`、`themes/` | 其余都是缓存 |
+| VS Code（`code-vault`） | `vault/.vscode/user-data/User` | `settings.json`、`keybindings.json`、`snippets/` | `workspaceStorage`、`globalStorage`、`Cache`、`extensions` |
+| opencode（`opencode-vault`） | `vault/.opencode` | 不建议进快照 | 会话/登录态和密钥绑定，重登更省事 |
 
-**更稳的做法（推荐）**：先在 Linux 上把 App 跑一次，让它生成原生配置目录，然后**只覆盖单个数据文件**（比如把 `dbx.db` 拷到 `~/.config/com.dbx.app/dbx.db`），而不是整目录替换。
-
-**想现在就用脚本导**：把 `IMPORT_ITEMS` 收窄并配好 `IMPORT_SKIP`，例如只导 DBX 且挡掉垃圾：
-
-```bash
-IMPORT_ITEMS="com.dbx.app"
-IMPORT_SKIP="*-wal *-shm agent/jre-* plugins/.runtime/* *.log *secret.key.bak-* mcp-http-token"
-```
-
-然后 `./05-imports.sh`。若之后想导入 OpenIDEA，建议只留 settings：
-
-```bash
-# 手动挑文件，比整目录可靠
-mkdir -p ~/.config/ai.l0ng.openidea
-cp imports/ai.l0ng.openidea/settings.toml ~/.config/ai.l0ng.openidea/
-```
-
-`imports/README.md` 里有同样的清单，放文件前先看一眼。
+`vault/` 开头的路径要先 `hide` 挂载，否则 `--export` 会提示「不存在」。密库里的数据是**明文**导出的，`imports/home/vault/...` 提交前确认没有密码/token。
 
 ---
 
