@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================
-# run-all.sh — 依次执行 01/02/03/03-plus/04/05/06/07/08
-# 用法：./run-all.sh [--yes] [--no-desktop]
+# run-all.sh — 依次执行 01/02/03/03-plus/04/05/06/07/08/09
+# 用法：./run-all.sh [--yes] [--no-desktop] [--dry-run]
 #   --yes         不逐段询问（06 只装 hide，不初始化密库）
-#   --no-desktop  跳过 02-desktop、03-apps-plus、07-steam、08-gnome-layout（WSL / 无图形界面）
+#   --no-desktop  跳过 02-desktop、03-apps-plus、07-steam、08-gnome-layout、09-kvm（WSL / 无图形界面）
+#   --dry-run     只打印将要执行的脚本清单，不执行
 # 说明：WSL 里自动按 --no-desktop 处理；run-wsl-all.sh 是本脚本的简写入口
 # =============================================================
 
@@ -21,15 +22,17 @@ fi
 
 AUTO=0
 NO_DESKTOP=0
+DRY=0
 for arg in "$@"; do
   case "$arg" in
     -h|--help)
-      sed -n '2,7p' "$0"
+      sed -n '2,9p' "$0"
       exit 0
       ;;
     --yes|-y) AUTO=1 ;;
     --no-desktop|--wsl) NO_DESKTOP=1 ;;
-    *) echo "未知参数：$arg（可用 -h / --yes / --no-desktop）" >&2; exit 2 ;;
+    --dry-run|-n) DRY=1 ;;
+    *) echo "未知参数：$arg（可用 -h / --yes / --no-desktop / --dry-run）" >&2; exit 2 ;;
   esac
 done
 
@@ -57,6 +60,12 @@ if [[ "$NO_DESKTOP" -eq 0 ]]; then
 fi
 
 FAILED_SCRIPTS=()
+
+if (( DRY == 1 )); then
+  echo "将要执行：${SCRIPTS[*]}"
+  echo "（AUTO=$AUTO NO_DESKTOP=$NO_DESKTOP；未执行任何步骤）"
+  exit 0
+fi
 
 for script in "${SCRIPTS[@]}"; do
   if [[ ! -f "$script" ]]; then
