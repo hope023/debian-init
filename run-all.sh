@@ -53,7 +53,7 @@ SCRIPTS+=(04-docker.sh 05-imports.sh 06-vault.sh)
 # 07 只把 Steam 引导器之后的客户端本体补齐（无人值守，不需要图形会话），
 # 08 套用 desktop/gnome-layout.env 里记的图标布局与 dock 收藏；有桌面的机器才跑
 if [[ "$NO_DESKTOP" -eq 0 ]]; then
-  SCRIPTS+=(07-steam.sh 08-gnome-layout.sh)
+  SCRIPTS+=(07-steam.sh 08-gnome-layout.sh 09-kvm.sh)
 fi
 
 FAILED_SCRIPTS=()

@@ -78,14 +78,16 @@ WSL / 无桌面环境：
 | `03-apps.sh` | base 组应用：VS Code、DBX、`debs/` 里的本地包 | 跑 | 开发工具 |
 | `03-apps-plus.sh` | plus 组应用：Firefox、微信、Obsidian、FlClash、Hoppscotch、Helium、Steam、Handy、OBS、Timeshift、小工具 | 跳过 | 日常桌面软件 |
 | `04-docker.sh` | docker.io + compose v2 + 镜像加速 + 拉 RuoYi 中间件镜像 | 跑 | `/etc/docker/daemon.json`、4 个镜像 |
-| `05-imports.sh` | 把 `imports/` 里的 App 配置复制到 `~/.config/<名字>` | 跑 | 你的应用配置 |
+| `05-imports.sh` | 把 `imports/home`（家目录快照）按相对路径拷回 `~`；`--export` 反向导出当前配置进快照 | 跑 | 应用配置基线 |
 | `06-vault.sh` | 装 gocryptfs、建 `~/vault` 密库、安装 `hide` 命令 | 跑 | `~/.local/bin/hide` |
 | `07-steam.sh` | 完成 Steam 客户端 bootstrap（Debian 的 steam-installer 只是引导器，图标 "Install Steam" 就是没跑这一步） | 跑（需图形会话） | `~/.local/share/Steam/ubuntu12_32/steam` |
 | `08-gnome-layout.sh` | 套用/导出 GNOME 应用网格布局与 dock 收藏（`favorite-apps` + `app-picker-layout`）；`--export` 把当前布局写进 `desktop/gnome-layout.env` | 跑（需图形会话） | `desktop/gnome-layout.env` |
-| `run-all.sh` | 串 01→02→03→03-plus→04→05→06→07；`--no-desktop` 或 WSL 里自动跳 02/plus/07；用 `flock` 加锁，同一台机器只允许一个实例（两个实例抢 dpkg 锁会装出一堆假失败） | — | 全流程 |
+| `09-kvm.sh` | 装 KVM/QEMU + libvirt + virt-manager + OVMF + swtpm，加 libvirt 组、启 default NAT 网络，检查 `/dev/kvm` 并给出嵌套虚拟化的修法 | 跳过 | `virt-manager` 可用 |
+| `run-all.sh` | 串 01→02→03→03-plus→04→05→06→07→08→09；`--no-desktop` 或 WSL 里自动跳 02/plus/07/08/09；用 `flock` 加锁，同一台机器只允许一个实例（两个实例抢 dpkg 锁会装出一堆假失败） | — | 全流程 |
 | `run-wsl-all.sh` | 等价于 `run-all.sh --no-desktop`：01→03→04→05→06 | — | 精简全流程 |
 | `lib/common.sh` | 用户/sudo 自动配置、日志、sudo 保活、apt 封装、下载缓存、GitHub 资源解析、源探测 | — | 公共函数 |
 | `lib/apps.sh` | 13 个 `install_*` 函数 + 分组执行 + 失败汇总 | — | 应用安装库 |
+| `lib/kvm.sh` | KVM 安装、libvirt 组/单元/default 网络、`/dev/kvm` 体检 | — | 虚拟化配置 |
 | `lib/hide.sh` | `hide` 命令的源码，被 06 复制到 `~/.local/bin` | — | 密库命令行 |
 
 ---
@@ -176,6 +178,18 @@ GNOME「显示应用程序」的**排列顺序**是 Shell 自己按显示名排�
 - `org.gnome.shell app-picker-layout`：应用网格里每个图标的位置，以及**文件夹**（把一个图标拖到另一个图标上就成文件夹，比如把微信/Obsidian 拖进一个自建文件夹）。
 
 所以「先在虚拟机里手工拖动整理好，再把数据备份出来」是可行且更省事的做法：整理完跑 `./08-gnome-layout.sh --export`，它把这两个键原样写成 `desktop/gnome-layout.env`；新机器装完桌面后 `./08-gnome-layout.sh`（或 `run-all` 走到 08）自动套回去。`--export` 之后要手工再加图标/改文件夹，重新 export 一次即可，文件是可读的 GVariant 文本，也能直接编辑。
+
+### 09-kvm.sh — KVM / libvirt / virt-manager（跑 Windows）
+
+Debian 上跑 Windows 虚拟机的最优免费方案：KVM 内核加速 + QEMU + libvirt 管理 + virt-manager 图形界面。
+
+1. 装 `qemu-system-x86`、`libvirt-daemon-system`、`libvirt-clients`、`virt-manager`、`ovmf`（UEFI 固件，Win11 要 Secure Boot 变体）、`swtpm`+`swtpm-tools`（TPM 2.0，Win11 强制要求）。
+2. 把 `TARGET_USER` 加进 `libvirt` 组（下次登录生效；脚本内部用 `sudo virsh`，不受影响）。
+3. 启用 libvirt 的 systemd 单元：Debian 11+ 是模块化的 `virtqemud.socket`，老机器还剩 `libvirtd.socket`/`libvirtd.service`，存在哪个启哪个。
+4. 把 `default` NAT 网络设成开机自启并启动（Windows 客人靠它上网）。
+5. 检查 `/dev/kvm`：可用就报「硬件加速 OK」；不可用会区分三种情况给具体修法——物理机没开 VT-x/AMD-V、KVM 宿主要 `nested=1`、**Hyper-V 宿主**要在管理员 PowerShell 里执行 `Set-VMProcessor -VMName <虚机名> -ExposeVirtualizationExtensions $true`（虚机先关机）。
+
+装完在「虚拟系统管理器」里新建虚拟机、选 Windows ISO 即可。Windows 客人要额外装 `virtio-win.iso` 里的网卡/磁盘驱动，否则装完没网、磁盘跑 IDE 模拟速度。跑游戏别指望这套在嵌套环境里的表现：要 GPU 直通得物理机 + 第二块独显。
 
 ---
 
