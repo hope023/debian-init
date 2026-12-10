@@ -212,8 +212,9 @@ main() {
   esac
 
   if (( ${#PATHS[@]} == 0 )); then
-    warn "没有任何路径：在 config.env 配 IMPORT_PATHS，或先 ./05-imports.sh --export <路径>"
-    return 1
+    warn "没有任何路径可处理（imports/home 为空且 IMPORT_PATHS 未配），本轮跳过"
+    info "新机上放数据：从老机 ./05-imports.sh --export <路径>，把 imports/home 带过来"
+    return 0
   fi
   info "路径：${PATHS[*]}"
   [[ "$MODE" == "import" ]] && info "快照根：$IMPORT_SOURCES"
