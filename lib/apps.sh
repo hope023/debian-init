@@ -251,8 +251,10 @@ install_timeshift() {
 }
 
 install_extras() {
-  apt_install_optional gnome-shell-extension-appindicator
-  ok "附加工具完成（AppIndicator 扩展供微信/FlClash 托盘图标）"
+  # KDE 自带 StatusNotifier 托盘，不再需要 GNOME 的 AppIndicator 扩展；
+  # 这两个是让 GTK 应用（微信、Obsidian）在 Plasma 下也用 Breeze 外观
+  apt_install_optional breeze-gtk-theme kde-config-gtk-style breeze-icon-theme
+  ok "附加工具完成（Breeze GTK 主题供微信/FlClash 等 GTK 应用用）"
 }
 
 # ---------- 办公 / 视频 / zed / opencode ----------

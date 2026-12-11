@@ -3,7 +3,7 @@
 # run-all.sh — 依次执行 01/02/03/03-plus/04/05/06/07/08/09
 # 用法：./run-all.sh [--yes] [--no-desktop] [--dry-run]
 #   --yes         不逐段询问（06 只装 hide，不初始化密库）
-#   --no-desktop  跳过 02-desktop、03-apps-plus、07-steam、08-gnome-layout、09-kvm（WSL / 无图形界面）
+#   --no-desktop  跳过 02-desktop、03-apps-plus、07-steam、08-kde-settings、09-kvm（WSL / 无图形界面）
 #   --dry-run     只打印将要执行的脚本清单，不执行
 # 说明：WSL 里自动按 --no-desktop 处理；run-wsl-all.sh 是本脚本的简写入口
 # =============================================================
@@ -54,9 +54,9 @@ else
 fi
 SCRIPTS+=(04-docker.sh 05-imports.sh 06-vault.sh)
 # 07 只把 Steam 引导器之后的客户端本体补齐（无人值守，不需要图形会话），
-# 08 套用 desktop/gnome-layout.env 里记的图标布局与 dock 收藏；有桌面的机器才跑
+# 08 套用 desktop/kde-settings.env 里记的 KDE 偏好（字体/图标/窗口按钮）；有桌面的机器才跑
 if [[ "$NO_DESKTOP" -eq 0 ]]; then
-  SCRIPTS+=(07-steam.sh 08-gnome-layout.sh 09-kvm.sh)
+  SCRIPTS+=(07-steam.sh 08-kde-settings.sh 09-kvm.sh)
 fi
 
 FAILED_SCRIPTS=()
